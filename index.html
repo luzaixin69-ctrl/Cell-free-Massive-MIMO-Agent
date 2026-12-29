@@ -1,1 +1,32 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width, initial-scale=1.0"/><meta name="theme-color" content="#252a34"/><title>无界 · 本地 Agent IDE</title></head><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>
+<!doctype html>
+<html lang="zh-CN" data-theme="light" data-accent="teal">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#1f6f65" />
+    <title>无界 · Cell-free 科研 Agent 工作台</title>
+    <script>
+      (function () {
+        try {
+          var raw = localStorage.getItem('cellfree-ui-prefs');
+          if (!raw) return;
+          var p = JSON.parse(raw);
+          if (['light', 'paper', 'slate', 'dark'].indexOf(p.theme) >= 0) {
+            document.documentElement.dataset.theme = p.theme;
+            document.documentElement.style.colorScheme = p.theme === 'dark' ? 'dark' : 'light';
+          }
+          if (['teal', 'blue', 'indigo', 'amber'].indexOf(p.accent) >= 0) {
+            document.documentElement.dataset.accent = p.accent;
+          }
+          if ([14, 15, 16, 18].indexOf(Number(p.fontSize)) >= 0) {
+            document.documentElement.style.setProperty('--font-size-base', Number(p.fontSize) + 'px');
+          }
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

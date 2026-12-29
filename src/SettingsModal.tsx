@@ -1,0 +1,627 @@
+import {useEffect, useState} from 'react';
+import {
+  CheckCircle2,
+  Cpu,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Palette,
+  RefreshCw,
+  RotateCcw,
+  ShieldCheck,
+  SlidersHorizontal,
+  Trash2,
+  X,
+  XCircle,
+} from 'lucide-react';
+import {
+  ACCENT_OPTIONS,
+  DEFAULT_PREFS,
+  FONT_SIZE_OPTIONS,
+  THEME_OPTIONS,
+  type UiPreferences,
+} from './theme';
+
+export type SettingsTab = 'appearance' | 'model' | 'profile';
+
+export type ProviderPreset = {
+  id: 'openai' | 'deepseek' | 'openrouter' | 'ollama' | 'custom';
+  name: string;
+  baseUrl: string;
+  defaultModel: string;
+  requiresKey: boolean;
+  note: string;
+};
+
+export type PublicModelSettings = {
+  mode: 'codex' | 'openai-compatible';
+  presetId: ProviderPreset['id'];
+  baseUrl: string;
+  model: string;
+  hasApiKey: boolean;
+  apiKeyMasked: string;
+  envApiKeyConfigured: boolean;
+  updatedAt?: string;
+  presets: ProviderPreset[];
+};
+
+export type ModelStatus = {
+  available: boolean;
+  loggedIn: boolean;
+  mode: string;
+  message: string;
+  version?: string;
+  providerMode?: string;
+  modelName?: string;
+  baseUrl?: string;
+  presetId?: string;
+};
+
+async function apiJson<T = any>(path: string, body?: unknown, method?: string): Promise<T> {
+  const r = await fetch('/api' + path, {
+    method: method || (body === undefined ? 'GET' : 'POST'),
+    headers: {'Content-Type': 'application/json'},
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await r.json();
+  if (!r.ok) throw Error(data.error || '请求失败');
+  return data;
+}
+
+export default function SettingsModal({
+  initialTab,
+  prefs,
+  onChangePrefs,
+  model,
+  onModelUpdated,
+  profile,
+  onProfileChange,
+  onSaveProfile,
+  onNotify,
+  onClose,
+}: {
+  initialTab: SettingsTab;
+  prefs: UiPreferences;
+  onChangePrefs: (next: UiPreferences) => void;
+  model: ModelStatus;
+  onModelUpdated: (status: ModelStatus, settings?: PublicModelSettings) => void;
+  profile: {name: string; focus: string; terms: string; notes?: string} | undefined;
+  onProfileChange: (next: any) => void;
+  onSaveProfile: () => Promise<void>;
+  onNotify: (msg: string) => void;
+  onClose: () => void;
+}) {
+  const [tab, setTab] = useState<SettingsTab>(initialTab);
+  const [settings, setSettings] = useState<PublicModelSettings>();
+  const [mode, setMode] = useState<'codex' | 'openai-compatible'>('codex');
+  const [presetId, setPresetId] = useState<ProviderPreset['id']>('openai');
+  const [baseUrl, setBaseUrl] = useState('https://api.openai.com/v1');
+  const [modelName, setModelName] = useState('gpt-4o-mini');
+  const [apiKeyInput, setApiKeyInput] = useState('');
+  const [showKey, setShowKey] = useState(false);
+  const [clearApiKey, setClearApiKey] = useState(false);
+
+  const [busy, setBusy] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<{ok: boolean; message: string; detail?: string; latencyMs?: number}>();
+  const [formError, setFormError] = useState('');
+  const [loginUrl, setLoginUrl] = useState('');
+
+  const loadSettings = async () => {
+    try {
+      const data = await apiJson<PublicModelSettings>('/ide/settings/model');
+      setSettings(data);
+      setMode(data.mode);
+      setPresetId(data.presetId);
+      setBaseUrl(data.baseUrl);
+      setModelName(data.model);
+      setApiKeyInput('');
+      setClearApiKey(false);
+    } catch (e) {
+      setFormError((e as Error).message);
+    }
+  };
+
+  useEffect(() => {
+    setTab(initialTab);
+  }, [initialTab]);
+
+  useEffect(() => {
+    void loadSettings();
+  }, []);
+
+  const applyPreset = (p: ProviderPreset) => {
+    setPresetId(p.id);
+    if (p.baseUrl) setBaseUrl(p.baseUrl);
+    if (p.defaultModel) setModelName(p.defaultModel);
+    setTestResult(undefined);
+    setFormError('');
+  };
+
+  const handleSaveModel = async () => {
+    setBusy(true);
+    setFormError('');
+    try {
+      const res = await apiJson<{settings: PublicModelSettings; status: ModelStatus}>(
+        '/ide/settings/model',
+        {
+          mode,
+          presetId,
+          baseUrl,
+          model: modelName,
+          apiKey: apiKeyInput.trim() || undefined,
+          clearApiKey,
+        },
+        'PUT',
+      );
+      setSettings(res.settings);
+      setApiKeyInput('');
+      setClearApiKey(false);
+      onModelUpdated(res.status, res.settings);
+      onNotify(
+        mode === 'openai-compatible'
+          ? `已保存并激活自定义 API（${res.settings.model}），对话、润色与问答已同步生效。`
+          : '已切换为 Codex 本机订阅模式。',
+      );
+    } catch (e) {
+      setFormError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleTestConnection = async () => {
+    setTesting(true);
+    setFormError('');
+    setTestResult(undefined);
+    try {
+      const res = await apiJson<{ok: boolean; message: string; detail?: string; latencyMs?: number; status?: ModelStatus}>(
+        '/ide/settings/model/test',
+        mode === 'codex'
+          ? {mode: 'codex'}
+          : {
+              mode: 'openai-compatible',
+              presetId,
+              baseUrl,
+              model: modelName,
+              apiKey: apiKeyInput.trim() || undefined,
+              clearApiKey,
+            },
+      );
+      setTestResult(res);
+      if (res.status) onModelUpdated(res.status);
+    } catch (e) {
+      setTestResult({ok: false, message: (e as Error).message});
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const currentPreset = settings?.presets.find((p) => p.id === presetId);
+
+  return (
+    <div className="modal-backdrop" onClick={(e) => e.target === e.currentTarget && onClose()}>
+      <section className="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-heading">
+        <div className="settings-header">
+          <div>
+            <h2 id="settings-heading">工作台设置</h2>
+            <p>自定义界面配色、编辑器与终端主题，以及 Codex / OpenAI 兼容 API 连接。</p>
+          </div>
+          <button className="icon-close" onClick={onClose} aria-label="关闭设置">
+            <X size={20} />
+          </button>
+        </div>
+
+        <div className="settings-body">
+          <nav className="settings-nav" aria-label="设置分类">
+            <button
+              className={tab === 'appearance' ? 'active' : ''}
+              onClick={() => setTab('appearance')}
+            >
+              <Palette size={17} />
+              <span>外观与配色</span>
+            </button>
+            <button
+              className={tab === 'model' ? 'active' : ''}
+              onClick={() => setTab('model')}
+            >
+              <Cpu size={17} />
+              <span>模型与 API</span>
+            </button>
+            <button
+              className={tab === 'profile' ? 'active' : ''}
+              onClick={() => setTab('profile')}
+            >
+              <SlidersHorizontal size={17} />
+              <span>研究画像</span>
+            </button>
+          </nav>
+
+          <div className="settings-content">
+            {tab === 'appearance' && (
+              <div className="settings-pane">
+                <div className="settings-section-head">
+                  <div>
+                    <h3>界面配色主题</h3>
+                    <p>实时生效并同步联动 Monaco 代码编辑器与底部终端配色，刷新页面自动保留。</p>
+                  </div>
+                  <button
+                    className="ghost-btn"
+                    onClick={() => {
+                      onChangePrefs(DEFAULT_PREFS);
+                      onNotify('已恢复默认外观配色与字号。');
+                    }}
+                  >
+                    <RotateCcw size={14} /> 恢复默认
+                  </button>
+                </div>
+
+                <div className="theme-grid">
+                  {THEME_OPTIONS.map((t) => {
+                    const selected = prefs.theme === t.id;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        className={`theme-card ${selected ? 'selected' : ''}`}
+                        onClick={() => onChangePrefs({...prefs, theme: t.id})}
+                        aria-pressed={selected}
+                      >
+                        <div
+                          className="theme-swatch"
+                          style={{
+                            background: t.preview.bg,
+                            borderColor: t.preview.border,
+                          }}
+                        >
+                          <span
+                            className="swatch-side"
+                            style={{background: t.preview.sidebar, borderRightColor: t.preview.border}}
+                          />
+                          <span className="swatch-main">
+                            <i style={{background: t.preview.text, width: '62%'}} />
+                            <i style={{background: t.preview.muted, width: '84%', opacity: 0.65}} />
+                            <i style={{background: 'var(--accent)', width: '42%'}} />
+                          </span>
+                        </div>
+                        <div className="theme-meta">
+                          <strong>{t.name}</strong>
+                          <small>{t.desc}</small>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="settings-block">
+                  <h3>强调色</h3>
+                  <div className="accent-row">
+                    {ACCENT_OPTIONS.map((a) => {
+                      const active = prefs.accent === a.id;
+                      return (
+                        <button
+                          key={a.id}
+                          type="button"
+                          className={`accent-pill ${active ? 'selected' : ''}`}
+                          onClick={() => onChangePrefs({...prefs, accent: a.id})}
+                          aria-pressed={active}
+                        >
+                          <span
+                            className="accent-dot"
+                            style={{background: prefs.theme === 'dark' ? a.darkSwatch : a.swatch}}
+                          />
+                          <span>{a.name}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="settings-block">
+                  <h3>正文字号</h3>
+                  <div className="fontsize-row">
+                    {FONT_SIZE_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        className={`size-pill ${prefs.fontSize === opt.value ? 'selected' : ''}`}
+                        onClick={() => onChangePrefs({...prefs, fontSize: opt.value})}
+                        aria-pressed={prefs.fontSize === opt.value}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {tab === 'model' && (
+              <div className="settings-pane">
+                <div className="active-model-strip">
+                  <span className={`status-led ${model.loggedIn ? 'ok' : 'warn'}`} />
+                  <div>
+                    <strong>当前激活：{model.mode}</strong>
+                    <small>{model.message}</small>
+                  </div>
+                </div>
+
+                <h3>运行模式</h3>
+                <div className="mode-cards">
+                  <button
+                    type="button"
+                    className={`mode-card ${mode === 'codex' ? 'selected' : ''}`}
+                    onClick={() => {
+                      setMode('codex');
+                      setTestResult(undefined);
+                      setFormError('');
+                    }}
+                  >
+                    <strong>Codex 本机订阅模式</strong>
+                    <small>使用官方 Codex CLI / ChatGPT 订阅，支持项目读写、命令执行与审批。</small>
+                  </button>
+                  <button
+                    type="button"
+                    className={`mode-card ${mode === 'openai-compatible' ? 'selected' : ''}`}
+                    onClick={() => {
+                      setMode('openai-compatible');
+                      setTestResult(undefined);
+                      setFormError('');
+                    }}
+                  >
+                    <strong>自定义 OpenAI 兼容 API</strong>
+                    <small>支持 OpenAI、DeepSeek、OpenRouter、本地 Ollama 等接口，对话/润色/问答统一生效。</small>
+                  </button>
+                </div>
+
+                {formError && <div className="tool-alert error">{formError}</div>}
+
+                {mode === 'codex' ? (
+                  <div className="provider-box">
+                    <p>
+                      官方 Codex 客户端负责登录认证与沙箱执行。你可以点击下方按钮通过 ChatGPT 订阅登录，或使用后端已配置的环境变量密钥。
+                    </p>
+                    <div className="codex-action-list">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={async () => {
+                          setBusy(true);
+                          setFormError('');
+                          try {
+                            const r = await apiJson<{url: string}>('/ide/login', {});
+                            setLoginUrl(r.url);
+                          } catch (e) {
+                            setFormError((e as Error).message);
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                      >
+                        获取 ChatGPT 官方登录链接
+                      </button>
+                      {loginUrl && (
+                        <a className="inline-ext-link" href={loginUrl} target="_blank" rel="noreferrer">
+                          前往官方页面完成登录 <ExternalLink size={14} />
+                        </a>
+                      )}
+                      {settings?.envApiKeyConfigured && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={async () => {
+                            setBusy(true);
+                            setFormError('');
+                            try {
+                              await apiJson('/ide/login/api', {});
+                              const st = await apiJson<ModelStatus>('/ide/status');
+                              onModelUpdated(st);
+                              onNotify('已使用后端 OPENAI_API_KEY 激活官方 Codex。');
+                            } catch (e) {
+                              setFormError((e as Error).message);
+                            } finally {
+                              setBusy(false);
+                            }
+                          }}
+                        >
+                          使用后端环境变量 OPENAI_API_KEY 登录 Codex
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="provider-box">
+                    <label className="field-label">常用服务商一键预设</label>
+                    <div className="preset-row">
+                      {(settings?.presets || []).map((p) => (
+                        <button
+                          key={p.id}
+                          type="button"
+                          className={`preset-chip ${presetId === p.id ? 'selected' : ''}`}
+                          onClick={() => applyPreset(p)}
+                        >
+                          {p.name}
+                        </button>
+                      ))}
+                    </div>
+                    {currentPreset && <small className="preset-note">{currentPreset.note}</small>}
+
+                    <div className="api-form-grid">
+                      <label>
+                        <span>Base URL</span>
+                        <input
+                          value={baseUrl}
+                          onChange={(e) => {
+                            setBaseUrl(e.target.value);
+                            setTestResult(undefined);
+                          }}
+                          placeholder="例如 https://api.openai.com/v1"
+                          spellCheck={false}
+                        />
+                      </label>
+
+                      <label>
+                        <span>Model 名称</span>
+                        <input
+                          value={modelName}
+                          onChange={(e) => {
+                            setModelName(e.target.value);
+                            setTestResult(undefined);
+                          }}
+                          placeholder="例如 gpt-4o-mini / deepseek-chat / qwen2.5:14b"
+                          spellCheck={false}
+                        />
+                      </label>
+
+                      <label className="full-span">
+                        <span className="key-label-row">
+                          <span>API Key {presetId === 'ollama' ? '（本地 Ollama 可留空）' : ''}</span>
+                          {settings?.hasApiKey && !clearApiKey && (
+                            <span className="masked-badge">
+                              <KeyRound size={12} /> 已配置：{settings.apiKeyMasked}
+                            </span>
+                          )}
+                          {!settings?.hasApiKey &&
+                            !clearApiKey &&
+                            presetId === 'openai' &&
+                            settings?.envApiKeyConfigured && (
+                              <span className="masked-badge">
+                                <KeyRound size={12} /> 已检测到后端环境变量 OPENAI_API_KEY
+                              </span>
+                            )}
+                          {clearApiKey && <span className="masked-badge cleared">保存后将清空已存密钥</span>}
+                        </span>
+                        <div className="key-input-row">
+                          <input
+                            type={showKey ? 'text' : 'password'}
+                            value={apiKeyInput}
+                            onChange={(e) => {
+                              setApiKeyInput(e.target.value);
+                              if (e.target.value) setClearApiKey(false);
+                              setTestResult(undefined);
+                            }}
+                            placeholder={
+                              settings?.hasApiKey && !clearApiKey
+                                ? '留空表示保持当前已保存密钥，或输入新密钥覆盖'
+                                : '输入 sk-... 密钥（仅保存在本机 data 目录）'
+                            }
+                            autoComplete="off"
+                            spellCheck={false}
+                          />
+                          <button
+                            type="button"
+                            className="icon-inline-btn"
+                            aria-label={showKey ? '隐藏输入' : '显示输入'}
+                            onClick={() => setShowKey(!showKey)}
+                          >
+                            {showKey ? <EyeOff size={16} /> : <Eye size={16} />}
+                          </button>
+                          {settings?.hasApiKey && (
+                            <button
+                              type="button"
+                              className="icon-inline-btn danger"
+                              title="清空已保存的 API Key"
+                              onClick={() => {
+                                setApiKeyInput('');
+                                setClearApiKey(true);
+                                setTestResult(undefined);
+                              }}
+                            >
+                              <Trash2 size={15} /> 清空
+                            </button>
+                          )}
+                        </div>
+                      </label>
+                    </div>
+                  </div>
+                )}
+
+                {testResult && (
+                  <div className={`tool-alert ${testResult.ok ? 'ok' : 'error'}`}>
+                    <div className="test-res-row">
+                      {testResult.ok ? <CheckCircle2 size={16} /> : <XCircle size={16} />}
+                      <div>
+                        <strong>{testResult.message}</strong>
+                        {testResult.detail && <div className="test-detail">{testResult.detail}</div>}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div className="settings-footer-bar">
+                  <button type="button" onClick={handleTestConnection} disabled={testing || busy}>
+                    <RefreshCw size={15} className={testing ? 'spin' : ''} />
+                    {testing ? '正在测试连接…' : '测试连接'}
+                  </button>
+                  <button type="button" className="primary" onClick={handleSaveModel} disabled={busy || testing}>
+                    {busy ? '正在保存…' : mode === 'openai-compatible' ? '保存并激活 API 模式' : '保存并切换至 Codex 模式'}
+                  </button>
+                </div>
+
+                <div className="security-note">
+                  <ShieldCheck size={16} />
+                  <span>
+                    安全说明：API 配置保存在本地 <code>data/model-settings.json</code>（已加入 <code>.gitignore</code>，绝不提交到 Git）。界面仅展示脱敏标识，不回显完整密钥。
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {tab === 'profile' && (
+              <div className="settings-pane">
+                <h3>Cell-free 研究画像</h3>
+                <p>用于记录你的研究主题、关注方向与常用术语约定，仅保存在本机应用数据目录。</p>
+                {profile && (
+                  <div className="profile-form">
+                    <label>
+                      <span>研究项目名称</span>
+                      <input
+                        value={profile.name}
+                        onChange={(e) => onProfileChange({...profile, name: e.target.value})}
+                      />
+                    </label>
+                    <label>
+                      <span>研究关注点</span>
+                      <textarea
+                        value={profile.focus}
+                        onChange={(e) => onProfileChange({...profile, focus: e.target.value})}
+                      />
+                    </label>
+                    <label>
+                      <span>术语约定</span>
+                      <textarea
+                        value={profile.terms}
+                        onChange={(e) => onProfileChange({...profile, terms: e.target.value})}
+                      />
+                    </label>
+                    <div className="settings-footer-bar">
+                      <a className="inline-ext-link" href="/?research=1" target="_blank" rel="noreferrer">
+                        打开知识库与领域问答页面 <ExternalLink size={14} />
+                      </a>
+                      <button
+                        type="button"
+                        className="primary"
+                        disabled={busy}
+                        onClick={async () => {
+                          setBusy(true);
+                          try {
+                            await onSaveProfile();
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                      >
+                        保存研究画像
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+}

@@ -3,12 +3,13 @@ import {readFileSync,writeFileSync,existsSync,mkdirSync,appendFileSync} from 'no
 import {replaceTex,checks,search,type Source} from './core.ts';import {WorkStore} from './store.ts';import {CodexAdapter} from './model.ts';import {protectPolish,restorePolish} from './polish.ts';
 import {createIde} from './ide.ts';
 import {createRuntime} from './runtime.ts';
-const root=resolve(import.meta.dirname,'..');const data=join(root,'data');mkdirSync(data,{recursive:true});const work=new WorkStore(join(data,'workspace'));const model=new CodexAdapter(join(data,'model-context'));const app=express();
+import {ModelSettingsStore} from './llm-settings.ts';
+const root=resolve(import.meta.dirname,'..');const data=join(root,'data');mkdirSync(data,{recursive:true});const work=new WorkStore(join(data,'workspace'));const modelSettings=new ModelSettingsStore(data);const model=new CodexAdapter(join(data,'model-context'),modelSettings);const app=express();
 const upload=multer({storage:multer.memoryStorage(),limits:{fileSize:12*1024*1024,files:1}});const allowed=new Set(['127.0.0.1:4318','localhost:4318','127.0.0.1:5173','localhost:5173']);
-app.use((req,res,next)=>{if(!allowed.has(req.headers.host||''))return res.status(403).json({error:'仅允许本机访问。'});const origin=req.headers.origin;if(origin){try{if(!allowed.has(new URL(origin).host))return res.status(403).json({error:'拒绝跨站请求。'});}catch{return res.status(403).end();}}if(req.headers['sec-fetch-site']==='cross-site')return res.status(403).end();next();});app.use(express.json({limit:'2mb'}));
+app.use((req,res,next)=>{if(!allowed.has(req.headers.host||''))return res.status(403).json({error:'仅允许本机访问。'});const origin=req.headers.origin;if(origin){try{if(!allowed.has(new URL(origin).host))return res.status(403).json({error:'拒绝跨站请求。'});}catch{return res.status(403).end();}}if(req.headers['sec-fetch-site']==='cross-site')return res.status(403).end();next();});app.use(express.json({limit:'6mb'}));
 const jsonRead=(name:string,fallback:any)=>existsSync(join(data,name))?JSON.parse(readFileSync(join(data,name),'utf8')):fallback;const jsonWrite=(name:string,value:any)=>writeFileSync(join(data,name),JSON.stringify(value,null,2));let sources:Source[]=jsonRead('sources.json',[]);const proposals=new Map<string,ReturnType<WorkStore['propose']>>();
 const runtime=createRuntime(root);app.get('/api/health',(_req,res)=>res.json({...runtime.info,uptime:Math.floor(process.uptime()),built:existsSync(join(root,'dist','index.html'))}));
-const ide=createIde(join(data,'ide'),root);app.use('/api/ide',ide.router);
+const ide=createIde(join(data,'ide'),root,model,modelSettings);app.use('/api/ide',ide.router);
 const propose=(text:string,kind:string)=>{if(proposals.size>100)proposals.clear();const p=work.propose(text,kind);proposals.set(p.id,p);return p;};
 app.get('/api/project',(_req,res)=>res.json({text:work.read(),bib:jsonRead('bibliography.json',{text:''}).text,profile:jsonRead('profile.json',{name:'Cell-free Massive MIMO',focus:'用户中心协作、导频分配、信道估计、频谱效率',terms:'AP = 接入点\nUE = 用户设备\nCSI = 信道状态信息\nCell-free = 无蜂窝',notes:'请按你的研究设定编辑；此画像不是文献来源。'}),sourceCount:sources.length}));
 app.put('/api/profile',(req,res)=>{const profile=req.body;if(typeof profile.name!=='string'||typeof profile.terms!=='string')throw Error('画像格式无效。');jsonWrite('profile.json',profile);res.json({ok:true});});

@@ -11,9 +11,9 @@ export function scanTex(text:string):Piece[]{
     if(text[i]==='\\'){
       const match=/^\\([a-zA-Z@]+\*?|.)/.exec(text.slice(i));const cmd=match?.[1]||''; i+=match?.[0].length||1;
       if(['(','[',')',']'].includes(cmd)){math=cmd==='('||cmd==='[';push(start,i,'protected');continue;}
-      if(/^(begin|end)$/.test(cmd)){const arg=/^\{([^}]+)\}/.exec(text.slice(i));if(arg){i+=arg[0].length;if(cmd==='begin'&&/^(verbatim|Verbatim|lstlisting|minted)\*?$/.test(arg[1])){const endToken=`\\end{${arg[1]}}`;const end=text.indexOf(endToken,i);i=end<0?text.length:end+endToken.length;}if(/^(equation|align|alignat|gather|multline|displaymath|math|eqnarray|flalign)\*?$/.test(arg[1]))envMath=cmd==='begin';}push(start,i,'protected');continue;}
-      if(/^(cite\w*|ref|eqref|pageref|autoref|cref|Cref|label|url|href|path|includegraphics|input|include|bibliography|bibliographystyle|addbibresource|documentclass|usepackage|newcommand|renewcommand|def|verb)\*?$/.test(cmd)){
-        if(cmd==='verb'||cmd==='verb*'){const sep=text[i++];const end=text.indexOf(sep,i);i=end<0?text.length:end+1;}
+      if(/^(begin|end)$/.test(cmd)){const arg=/^\{([^}]+)\}/.exec(text.slice(i));if(arg){i+=arg[0].length;if(cmd==='begin'&&/^(verbatim|Verbatim|lstlisting|minted)\*?$/.test(arg[1])){const endToken=`\\end{${arg[1]}}`;const end=text.indexOf(endToken,i);i=end<0?text.length:end+endToken.length;}if(/^(equation|align|alignat|gather|multline|displaymath|math|eqnarray|flalign|IEEEeqnarray|subequations|split|cases)\*?$/.test(arg[1]))envMath=cmd==='begin';}push(start,i,'protected');continue;}
+      if(/^(cite\w*|ref|eqref|pageref|autoref|cref|Cref|nameref|hyperref|label|url|href|path|includegraphics|input|include|bibliography|bibliographystyle|addbibresource|documentclass|usepackage|newcommand|renewcommand|providecommand|DeclareMathOperator|def|verb|lstinline|acro|ac|acs|acl|acf|gls|glspl)\*?$/.test(cmd)){
+        if(cmd==='verb'||cmd==='verb*'||cmd==='lstinline'){const sep=text[i++];const end=text.indexOf(sep,i);i=end<0?text.length:end+1;}
         else {while(i<text.length){while(/\s/.test(text[i]||'')&&text[i]!== '\n')i++;if(text[i]==='['){const end=text.indexOf(']',i);i=end<0?text.length:end+1;}else if(text[i]==='{')i=groupEnd(i);else break;}}
       }
       push(start,i,'protected');continue;

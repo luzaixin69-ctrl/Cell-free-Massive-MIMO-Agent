@@ -8,7 +8,7 @@
     "server": "tsx server/index.ts",
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
-    "test": "tsx --test server/core.test.ts server/ide.test.ts server/directories.test.ts",
+    "test": "tsx --test server/core.test.ts server/ide.test.ts server/directories.test.ts server/llm-settings.test.ts server/research.test.ts",
     "smoke:directories": "tsx server/directory-smoke.ts",
     "smoke:lifecycle": "tsx server/lifecycle-smoke.ts",
     "smoke:ide": "tsx server/ide-smoke.ts",
@@ -18,6 +18,7 @@
   "dependencies": {
     "diff": "^8.0.0",
     "express": "^5.1.0",
+    "lucide-react": "^1.96.0",
     "monaco-editor": "0.52.2",
     "multer": "^2.0.0",
     "pdf-parse": "^2.4.5",

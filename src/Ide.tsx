@@ -1,26 +1,1398 @@
-import {useEffect,useRef,useState} from 'react';import DirectoryPicker from './DirectoryPicker';import {CodeEditor,FileDiff} from './editor';import './ide.css';
-type Project={id:string;name:string;root:string};type Entry={name:string;path:string;directory:boolean;blocked:boolean};type FileTab={path:string;content:string;disk:string;version:string};type Event={id:number;at:string;type:string;projectId:string;sessionId?:string;[key:string]:any};type Session={id:string;title:string;projectId:string;permission:string;actualPermission?:string;status:string;events:Event[]};type Job={id:string;command:string;status:string;code:number|null;output:string};type Approval={approvalId:string;kind:string;details:any};type Model={available:boolean;loggedIn:boolean;mode:string;message:string;version?:string};
-async function api<T=any>(path:string,body?:unknown,method?:string):Promise<T>{const r=await fetch('/api'+path,{method:method||(body===undefined?'GET':'POST'),headers:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});const data=await r.json();if(!r.ok)throw Error(data.error||'请求失败');return data;}
-const ide=(p:string,b?:unknown)=>api('/ide'+p,b);const perm=(s:string)=>s==='read-only'||s==='readOnly'?'只读':'工作区可写';
-export default function Ide(){const[projects,setProjects]=useState<Project[]>([]);const[projectId,setProjectId]=useState('');const[trees,setTrees]=useState<Record<string,Entry[]>>({});const[expanded,setExpanded]=useState<Set<string>>(new Set());const[tabs,setTabs]=useState<FileTab[]>([]);const[activePath,setActivePath]=useState('');const[sessions,setSessions]=useState<Session[]>([]);const[sessionId,setSessionId]=useState('');const[permission,setPermission]=useState('workspace-write');const[task,setTask]=useState('');const[jobs,setJobs]=useState<Job[]>([]);const[command,setCommand]=useState('');const[terminalTab,setTerminalTab]=useState('terminal');const[terminalId,setTerminalId]=useState('');const[notice,setNotice]=useState('');const[busy,setBusy]=useState(false);const[model,setModel]=useState<Model>({available:false,loggedIn:false,mode:'正在检测',message:'正在读取官方 Codex 登录状态'});const[loginUrl,setLoginUrl]=useState('');const[rootModal,setRootModal]=useState(false);const[rootInput,setRootInput]=useState('');const[preview,setPreview]=useState<any>();const[modelModal,setModelModal]=useState(false);const[apiConfig,setApiConfig]=useState<any>();const[profileModal,setProfileModal]=useState(false);const[profile,setProfile]=useState<any>();const[bottomHeight,setBottomHeight]=useState(250);const[chatWidth,setChatWidth]=useState(340);const[connection,setConnection]=useState('连接中');const[terminalConfirm,setTerminalConfirm]=useState(false);const chatEnd=useRef<HTMLDivElement>(null);const project=projects.find(p=>p.id===projectId),session=sessions.find(s=>s.id===sessionId),file=tabs.find(t=>t.path===activePath);const running=session&&['running','canceling'].includes(session.status);const activeJob=jobs.find(j=>j.id===terminalId)||jobs.at(-1);
-const work=async(fn:()=>Promise<void>)=>{setBusy(true);setNotice('');try{await fn();}catch(e){setNotice((e as Error).message);}finally{setBusy(false);}};
-useEffect(()=>{void work(async()=>{const p=await ide('/projects');setProjects(p.projects);setRootInput(p.defaultRoot);const previous=localStorage.getItem('local-ide-project');if(p.projects.some((x:Project)=>x.id===previous))setProjectId(previous!);});void ide('/status').then(setModel).catch(e=>setNotice(e.message));void api('/project').then(p=>setProfile(p.profile));void ide('/model-config').then(setApiConfig);},[]);
-useEffect(()=>{if(!projectId)return;setTabs([]);setActivePath('');setPreview(undefined);setExpanded(new Set());setTrees({});setSessions([]);setSessionId('');void work(async()=>{const [tree,list,terminal]=await Promise.all([ide('/tree?projectId='+projectId),ide('/sessions?projectId='+projectId),ide('/terminal?projectId='+projectId)]);setTrees({'':tree});setSessions(list);if(list.length)setSessionId(list[0].id);setJobs(terminal);setTerminalId(terminal.at(-1)?.id||'');});const source=new EventSource('/api/ide/events?projectId='+projectId);source.onopen=()=>setConnection('已连接');source.onerror=()=>setConnection('正在重连');source.onmessage=e=>{const event=JSON.parse(e.data) as Event;if(event.type==='file-saved')setNotice(`磁盘文件已保存：${event.path}`);if(event.sessionId)setSessions(current=>current.map(s=>{if(s.id!==event.sessionId||s.events.some(x=>x.id===event.id))return s;let status=s.status;if(event.type==='turn-started'||event.type==='user-message')status='running';if(event.type==='turn-completed'||event.type==='agent-error')status='idle';if(event.type==='turn-canceling')status='canceling';return {...s,status,actualPermission:event.type==='session-permission'?event.actualPermission:s.actualPermission,events:[...s.events,event].slice(-1500),title:event.type==='user-message'&&s.title==='新会话'?event.text.slice(0,32):s.title};}));if(event.type.startsWith('terminal-'))setJobs(current=>{const found=current.find(j=>j.id===event.jobId);if(event.type==='terminal-start'){setTerminalId(event.jobId);return found?current:[...current,{id:event.jobId,command:event.command,status:'running',output:'',code:null}];}return current.map(j=>j.id!==event.jobId?j:{...j,output:event.type==='terminal-output'?j.output+event.text:j.output,status:event.type==='terminal-exit'?event.status:event.type==='terminal-canceling'?'canceling':j.status,code:event.type==='terminal-exit'?event.code:j.code});});};return()=>source.close();},[projectId]);
-useEffect(()=>{chatEnd.current?.scrollIntoView({block:'end'});},[session?.events.length]);
-const openFile=(path:string)=>work(async()=>{if(tabs.some(t=>t.path===path)){setActivePath(path);return;}const f=await ide('/file?projectId='+projectId+'&path='+encodeURIComponent(path));setTabs(current=>[...current,{...f,disk:f.content}]);setActivePath(path);setPreview(undefined);});
-const toggle=(entry:Entry)=>work(async()=>{if(entry.blocked)throw Error('符号链接或目录联接不会被打开。');if(!entry.directory){await openFile(entry.path);return;}if(expanded.has(entry.path)){setExpanded(s=>{const n=new Set(s);n.delete(entry.path);return n;});return;}const list=await ide('/tree?projectId='+projectId+'&path='+encodeURIComponent(entry.path));setTrees(t=>({...t,[entry.path]:list}));setExpanded(s=>new Set(s).add(entry.path));});
-const tree=(path='',depth=0):React.ReactNode=>(trees[path]||[]).map(e=><div key={e.path}><button className={'tree-entry '+(activePath===e.path?'selected':'')} style={{paddingLeft:12+depth*15}} onClick={()=>toggle(e)} title={e.path} disabled={e.blocked}><span className="tree-arrow">{e.directory?(expanded.has(e.path)?'⌄':'›'):' '}</span><span className={e.directory?'folder-icon':'file-symbol'}>{e.directory?'▱':fileGlyph(e.name)}</span><span>{e.name}</span>{e.blocked&&<small>链接</small>}</button>{expanded.has(e.path)&&tree(e.path,depth+1)}</div>);
-const newSession=()=>work(async()=>{const s=await ide('/sessions',{projectId,permission});setSessions(list=>[...list,s]);setSessionId(s.id);});
-const sendTask=()=>work(async()=>{let id=sessionId;if(!id){const s=await ide('/sessions',{projectId,permission});setSessions(list=>[...list,s]);setSessionId(s.id);id=s.id;}const content=task;setTask('');await ide('/sessions/'+id+'/run',{text:content});});
-const refreshFile=()=>work(async()=>{if(!file)return;if(file.content!==file.disk&&!window.confirm('重新读取将丢弃此标签页未保存的编辑，继续吗？'))return;const f=await ide('/file?projectId='+projectId+'&path='+encodeURIComponent(file.path));setTabs(t=>t.map(x=>x.path===f.path?{...f,disk:f.content}:x));setPreview(undefined);});
-const approvals:Approval[]=[];for(const e of session?.events||[]){if(e.type==='approval')approvals.push({approvalId:e.approvalId,kind:e.kind,details:e.details});if(e.type==='approval-resolved'){const i=approvals.findIndex(a=>a.approvalId===e.approvalId);if(i>=0)approvals.splice(i,1);}}
-const resize=(axis:'vertical'|'horizontal',event:React.PointerEvent)=>{event.preventDefault();const start=axis==='vertical'?event.clientY:event.clientX,original=axis==='vertical'?bottomHeight:chatWidth;const move=(e:PointerEvent)=>{const delta=start-(axis==='vertical'?e.clientY:e.clientX);axis==='vertical'?setBottomHeight(Math.max(130,Math.min(window.innerHeight-260,original+delta))):setChatWidth(Math.max(260,Math.min(600,original+delta)));};const stop=()=>{window.removeEventListener('pointermove',move);window.removeEventListener('pointerup',stop);};window.addEventListener('pointermove',move);window.addEventListener('pointerup',stop);};
-return <div className="ide-app"><header className="ide-top"><div className="ide-logo"><span>◒</span> 无界 <b>通信科研 Agent</b></div><span className="ide-title">{project?.name||'打开本地项目'}</span><span className="top-model"><i className={model.loggedIn?'online':''}/>{model.mode}</span><button onClick={()=>setModelModal(true)}>模型 / API 连接</button><button onClick={()=>setProfileModal(true)}>CF 研究画像</button><a href="/?research=1" target="_blank" rel="noreferrer">科研辅助 ↗</a><button onClick={()=>setRootModal(true)}>打开项目</button></header><div className="ide-body"><aside className="activity-bar"><button className="active" title="项目与文件">▣</button><button title="新建 Agent 会话" onClick={newSession} disabled={!project}>◈</button><a href="/?research=1" target="_blank" rel="noreferrer" title="科研辅助">⌕</a><button className="activity-bottom" title="研究画像与模型" onClick={()=>setProfileModal(true)}>⚙</button></aside><aside className="explorer"><div className="pane-heading">项目 <button title="打开本地目录" onClick={()=>setRootModal(true)}>＋</button></div><select aria-label="切换项目" className="project-select" value={projectId} onChange={e=>{if(tabs.some(t=>t.content!==t.disk)&&!window.confirm('切换项目将关闭未保存的标签页，继续吗？'))return;setProjectId(e.target.value);localStorage.setItem('local-ide-project',e.target.value);}}><option value="">选择本地项目</option>{projects.map(p=><option value={p.id} key={p.id}>{p.name}</option>)}</select>{project&&<div className="root-caption" title={project.root}>{project.root}</div>}<div className="pane-heading files-heading">文件 <button title="刷新文件树" onClick={()=>work(async()=>{setTrees({'':await ide('/tree?projectId='+projectId)});setExpanded(new Set());})} disabled={!project}>↻</button></div><div className="file-tree">{project?tree():<div className="explorer-empty">打开一个本机目录<br/>浏览并编辑真实文件</div>}</div><div className="sessions-section"><div className="pane-heading">Agent 会话 <button title="新会话" onClick={newSession} disabled={!project}>＋</button></div><select aria-label="新会话权限" value={permission} onChange={e=>setPermission(e.target.value)}><option value="workspace-write">新会话：工作区可写</option><option value="read-only">新会话：只读</option></select><div className="session-list">{sessions.map(s=><button key={s.id} className={s.id===sessionId?'selected':''} onClick={()=>setSessionId(s.id)}><span>{s.status==='running'?'◌':'◇'}</span><div>{s.title}<small>{perm(s.actualPermission||s.permission)}{s.status==='running'?' · 执行中':''}</small></div></button>)}{!sessions.length&&<p>创建会话，给 Agent 一个任务</p>}</div></div></aside>
-<section className="workspace"><div className="workspace-top" style={{gridTemplateColumns:`minmax(0,1fr) 4px ${chatWidth}px`,height:`calc(100% - ${bottomHeight}px - 4px)`}}><section className="editor-pane"><div className="editor-tabs">{tabs.map(t=><button key={t.path} className={t.path===activePath?'active':''} onClick={()=>{setActivePath(t.path);setPreview(undefined);}}><span className="file-symbol">{fileGlyph(t.path)}</span>{t.path.split('/').pop()}{t.content!==t.disk&&<span className="dirty-dot">●</span>}<span className="tab-close" role="button" aria-label={'关闭 '+t.path} onClick={e=>{e.stopPropagation();if(t.content!==t.disk&&!window.confirm('关闭将丢弃未保存编辑，继续吗？'))return;setTabs(current=>current.filter(x=>x.path!==t.path));if(activePath===t.path)setActivePath(tabs.find(x=>x.path!==t.path)?.path||'');}}>×</span></button>)}</div>{file?<><div className="editor-path"><span title={file.path}>{file.path}</span><button onClick={refreshFile} disabled={busy}>从磁盘重读</button><button className="primary" disabled={busy||file.content===file.disk} onClick={()=>work(async()=>{const p=await ide('/file/preview',{projectId,path:file.path,content:file.content,version:file.version});setPreview({...p,before:file.disk});})}>检查保存差异</button></div>{preview&&preview.path===file.path?<><div className="diff-actions"><span>磁盘版本 → 编辑版本</span><button onClick={()=>setPreview(undefined)}>返回编辑</button><button className="primary" disabled={busy} onClick={()=>work(async()=>{const f=await ide('/file/apply',{id:preview.id,confirm:true,projectId});setTabs(list=>list.map(t=>t.path===f.path?{...f,disk:f.content}:t));setPreview(undefined);setNotice('已保存真实项目文件，修改前快照保存在应用数据目录。');})}>确认差异并保存文件</button></div><FileDiff before={preview.before} after={preview.content} path={file.path}/></>:<CodeEditor path={file.path} value={file.content} onChange={content=>setTabs(list=>list.map(t=>t.path===file.path?{...t,content}:t))}/>}<div className="editor-meta"><span>UTF-8</span><span>{file.content.split('\n').length} 行</span><span>{file.content===file.disk?'磁盘版本已同步':'未保存'}</span></div></>:<div className="editor-welcome"><div className="welcome-context">Cell-free Massive MIMO · 本地科研工作空间</div><h1>本地文件与差异预览</h1><p>读取本地论文与代码，执行科研任务，管理专业知识库。<br/>选择你的项目，从梳理仿真代码或检查论文开始。</p><button className="primary" onClick={()=>setRootModal(true)}>打开本地项目</button><div className="recent-projects"><h2>最近项目</h2>{projects.length?projects.slice(0,4).map(p=><button key={p.id} onClick={()=>{setProjectId(p.id);localStorage.setItem('local-ide-project',p.id);}}><span>▱</span><div><b>{p.name}</b><small>{p.root}</small></div><i>打开</i></button>):<p>打开一个本地项目后，会在这里显示。</p>}</div><div className="welcome-tasks"><button onClick={()=>setTask('请梳理当前项目的仿真入口、参数和结果文件，说明如何复现实验，暂不修改文件。')}>梳理仿真与复现实验</button><button onClick={()=>setTask('请阅读当前项目的论文与代码，检查公式符号和实现参数是否一致，先报告依据，不修改文件。')}>核对论文与实现</button><a href="/?research=1" target="_blank" rel="noreferrer">管理科研知识库 ↗</a></div><div className="welcome-shortcuts"><span>文件与编辑器<span>无需登录</span></span><span>PowerShell 命令终端<span>本机执行</span></span><span>Agent 对话<span>官方 Codex 登录</span></span></div></div>}</section><div className="vertical-resizer" onPointerDown={e=>resize('horizontal',e)}/><aside className="agent-pane"><div className="pane-heading">Agent <span className="agent-permission">{perm(session?.actualPermission||session?.permission||permission)}</span><button title="新会话" onClick={newSession} disabled={!project}>＋</button></div><div className="agent-toolbar"><span>{session?.title||'新任务'}</span>{running&&<button className="danger" onClick={()=>work(async()=>{await ide('/sessions/'+sessionId+'/cancel',{});})}>取消任务</button>}</div><div className="agent-conversation">{!model.loggedIn&&<div className="login-card"><b>连接官方 Codex</b><p>{model.message}</p><div><button disabled={!model.available||busy} onClick={()=>work(async()=>{const r=await ide('/login',{});setLoginUrl(r.url);})}>获取官方登录链接</button><button onClick={()=>work(async()=>setModel(await ide('/status')))}>刷新状态</button></div>{loginUrl&&<a className="official-link" href={loginUrl} target="_blank" rel="noreferrer">在官方页面自行登录 ↗</a>}<small>文件树、编辑器与命令终端不需要模型登录。</small></div>}{session?.events.some(e=>['user-message','agent-delta','agent-item','agent-error'].includes(e.type))?<Conversation events={session.events}/>:<div className="agent-empty"><span>◇</span><h1>让 AI 直接在你的科研项目里工作</h1><p>通信科研 Agent 可以读取本地论文与代码、执行任务并管理专业知识库。执行引擎复用官方 Codex，你在这里对话、审批和检查结果。</p><button className="primary" onClick={()=>setRootModal(true)}>打开本地项目</button><button onClick={()=>setModelModal(true)}>连接模型 / API</button><button onClick={()=>setTask('请先查看当前项目结构，说明主要入口与运行方式，暂不修改文件。')}>了解这个项目</button>{projects.length>0&&<div className="conversation-recent"><h3>最近项目</h3>{projects.slice(0,3).map(p=><button key={p.id} title={p.root} onClick={()=>{setProjectId(p.id);localStorage.setItem('local-ide-project',p.id);}}>▱ {p.name}</button>)}</div>}<button onClick={()=>setTask('请检查当前项目中与 Cell-free Massive MIMO 仿真相关的代码，并说明数据流，暂不修改文件。')}>阅读研究代码</button></div>}{approvals.map(a=><div className="approval-card" key={a.approvalId}><b>{a.kind==='command'?'命令执行审批':'文件写入审批'}</b>{a.details.reason&&<p>{a.details.reason}</p>}{a.details.command&&<pre>{a.details.command}</pre>}{a.details.cwd&&<small>目录：{a.details.cwd}</small>}{a.details.grantRoot&&<small>写入范围：{a.details.grantRoot}</small>}{a.details.changes?.map((c:any,i:number)=><details key={i} open><summary>{c.path}</summary><pre>{c.diff}</pre></details>)}<div>{[['accept','本次允许'],['decline','拒绝'],['cancel','取消']].map(([decision,title])=><button key={decision} className={decision==='accept'?'primary':''} onClick={()=>work(async()=>{await ide('/approvals/'+a.approvalId,{decision});})} disabled={busy}>{title}</button>)}</div></div>)}<div ref={chatEnd}/></div><div className="task-compose"><textarea aria-label="Agent 任务" value={task} onChange={e=>setTask(e.target.value)} placeholder={project?'向当前项目的 Agent 发送任务…':'先打开一个本地项目'} onKeyDown={e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'&&task.trim()&&model.loggedIn&&!running){e.preventDefault();void sendTask();}}}/><div><small>{project?`${perm(session?.permission||permission)} · 官方沙箱 / 按需审批`:'未选择项目'} </small><button className="primary" disabled={!project||!model.loggedIn||!task.trim()||busy||!!running} onClick={sendTask}>{running?'执行中':'发送任务'}</button></div><small className="permission-hint">工作区可写时，区内写入可能由 Codex 自动执行；需审批的操作会停在审批卡。</small></div></aside></div><div className="horizontal-resizer" onPointerDown={e=>resize('vertical',e)}/><section className="bottom-pane" style={{height:bottomHeight}}><div className="bottom-tabs"><button className={terminalTab==='terminal'?'active':''} onClick={()=>setTerminalTab('terminal')}>命令终端</button><button className={terminalTab==='events'?'active':''} onClick={()=>setTerminalTab('events')}>Agent 执行事件</button><span>{terminalTab==='terminal'?'PowerShell · 非 PTY · 本机权限':connection}</span>{terminalTab==='terminal'&&activeJob&&<><select aria-label="终端历史" value={activeJob.id} onChange={e=>setTerminalId(e.target.value)}>{jobs.map((j,i)=><option key={j.id} value={j.id}>命令 {i+1} · {j.status}</option>)}</select>{['running','canceling'].includes(activeJob.status)&&<button className="danger" onClick={()=>work(async()=>{await ide('/terminal/'+activeJob.id+'/cancel',{});})}>取消命令</button>}</>}</div>{terminalTab==='terminal'?<><div className="terminal-output">{activeJob?<><div className="terminal-command"><span>{project?.root} &gt;</span> {activeJob.command}</div><pre>{activeJob.output||'等待进程输出…'}</pre>{!['running','canceling'].includes(activeJob.status)&&<div className={'exit-code '+(activeJob.code===0?'success':'')}>{activeJob.status} · 退出码 {activeJob.code??'无'}</div>}</>:<div className="terminal-idle">PowerShell 命令终端 · {project?.root||'未选择项目'}<br/><span>在本机真实执行命令，工作目录绑定当前项目；不是完整交互 PTY。</span></div>}</div><form className="terminal-input" onSubmit={e=>{e.preventDefault();setTerminalConfirm(true);}}><span>PS &gt;</span><input aria-label="PowerShell 命令" value={command} onChange={e=>setCommand(e.target.value)} placeholder="输入命令，例如 Get-ChildItem" disabled={!project}/><button disabled={!project||!command.trim()||busy}>运行</button></form></>:<div className="execution-list">{(session?.events||[]).filter(e=>['agent-item','command-output','agent-diff','turn-started','turn-completed','agent-error','approval','approval-resolved'].includes(e.type)).map(e=><ExecutionEvent event={e} key={e.id}/>)}{!session?.events.length&&<p>此处只显示官方 Codex 返回的真实执行事件，不生成模拟工具调用。</p>}</div>}</section></section></div><footer className="ide-status"><span>⌁ {connection}</span><span>{project?.root||'本地 Agent IDE'}</span><span>{model.version||'官方 Codex'} <b>{busy?'处理中':'就绪'}</b></span></footer>{notice&&<div className="ide-notice" role="status"><span>{notice}</span><button onClick={()=>setNotice('')}>×</button></div>}
-{rootModal&&<DirectoryPicker initial={project?.root||rootInput} recent={projects.map(p=>({name:p.name,path:p.root}))} onClose={()=>setRootModal(false)} onOpen={async(root)=>{if(tabs.some(t=>t.content!==t.disk)&&!window.confirm('打开另一个项目将关闭未保存标签页，继续吗？'))return;const p=await ide('/projects',{root});setProjects(list=>[p,...list.filter(x=>x.id!==p.id)]);setProjectId(p.id);localStorage.setItem('local-ide-project',p.id);setRootInput(p.root);setRootModal(false);}}/>}
-{terminalConfirm&&<div className="modal-backdrop"><section className="ide-modal"><div className="modal-title"><h2>运行本机命令</h2><button onClick={()=>setTerminalConfirm(false)}>×</button></div><p>工作目录：{project?.root}</p><pre>{command}</pre><div className="modal-help">这是非 PTY 命令终端，不经过 Codex 沙箱。命令可使用你的系统权限访问其他目录；请确认命令内容。</div><div className="modal-actions"><button onClick={()=>setTerminalConfirm(false)}>取消</button><button className="primary" onClick={()=>work(async()=>{const j=await ide('/terminal',{projectId,command});setJobs(list=>list.some(x=>x.id===j.id)?list:[...list,j]);setTerminalId(j.id);setCommand('');setTerminalConfirm(false);setTerminalTab('terminal');})}>确认并运行</button></div></section></div>}
-{modelModal&&<div className="modal-backdrop"><section className="ide-modal model-settings"><div className="modal-title"><h2>Agent 与模型连接</h2><button onClick={()=>setModelModal(false)}>×</button></div><p>当前前端复用官方 Codex coding agent，文件工具、命令执行与审批由 Codex 完成。</p><b>当前状态：{model.mode}</b><p>模型：{apiConfig?.model||'官方默认模型'}</p><div className="connection-actions"><button onClick={()=>work(async()=>{const r=await ide('/login',{});setLoginUrl(r.url);})}>ChatGPT 订阅：获取官方登录链接</button>{loginUrl&&<a href={loginUrl} target="_blank" rel="noreferrer">自行完成官方登录 ↗</a>}<button disabled={!apiConfig?.apiConfigured||busy} onClick={()=>work(async()=>{await ide('/login/api',{});setModel(await ide('/status'));setNotice('已通过官方Codex启用API key模式；API调用按用量计费。');})}>API 模式：使用后端已配置的密钥</button><button onClick={()=>work(async()=>{setModel(await ide('/status'));setApiConfig(await ide('/model-config'));})}>刷新连接状态</button></div><h3>如何接入 OpenAI API</h3><p>启动本地后端前，在同一个 PowerShell 窗口配置，再启动服务。密钥只在后端和官方 Codex 管理，前端没有密钥输入框。</p><pre>{'$env:OPENAI_API_KEY = \'你的 API key\'\n$env:RESEARCH_MODEL = \'你的 API 模型名称\'\npowershell -ExecutionPolicy Bypass -File .\\start.ps1'}</pre><small>{apiConfig?.apiConfigured?'后端检测到API配置（不会显示密钥）。':'后端尚未检测到 OPENAI_API_KEY；设置后需要重启服务。'}</small><p className="modal-help">ChatGPT订阅受计划额度限制；API模式另计API费用。当前仅接入官方Codex/OpenAI，其他成熟Agent或兼容API仍需增加后端适配器，不会假装已支持。</p></section></div>}
-{profileModal&&<div className="modal-backdrop"><section className="ide-modal"><div className="modal-title"><h2>研究画像与模型</h2><button onClick={()=>setProfileModal(false)}>×</button></div>{profile&&<><label>研究项目<input value={profile.name} onChange={e=>setProfile({...profile,name:e.target.value})}/></label><label>CF 研究关注点<textarea value={profile.focus} onChange={e=>setProfile({...profile,focus:e.target.value})}/></label><label>术语约定<textarea value={profile.terms} onChange={e=>setProfile({...profile,terms:e.target.value})}/></label><button className="primary" onClick={()=>work(async()=>{await api('/profile',profile,'PUT');setNotice('CF 研究画像已保存，未自动发送给模型。');})}>保存画像</button></>}<hr/><b>{model.mode}</b><p>{model.message}</p><button onClick={()=>work(async()=>setModel(await ide('/status')))}>刷新官方登录状态</button><p className="modal-help">凭据由官方 Codex 管理。ChatGPT 订阅受计划额度限制；API key 模式另计 API 费用。只用于本机个人客户端。</p><a href="/?research=1" target="_blank" rel="noreferrer">打开知识库、论文检查与独立副本润色 ↗</a></section></div>}</div>}
-function fileGlyph(name:string){const ext=name.split('.').pop();return ext==='ts'||ext==='tsx'?'TS':ext==='js'?'JS':ext==='py'?'Py':ext==='md'?'M↓':ext==='tex'?'T':'≡';}
-function Conversation({events}:{events:Event[]}){const rows:{id:string;role:string;text:string}[]=[];for(const e of events){if(e.type==='user-message')rows.push({id:String(e.id),role:'user',text:e.text});if(e.type==='agent-delta'){let r=rows.find(r=>r.id===e.itemId);if(!r){r={id:e.itemId,role:'agent',text:''};rows.push(r);}r.text+=e.text;}if(e.type==='agent-item'&&e.item?.type==='agentMessage'&&e.phase==='completed'){const r=rows.find(r=>r.id===e.item.id);if(r)r.text=e.item.text;else rows.push({id:e.item.id,role:'agent',text:e.item.text});}if(e.type==='agent-error'||e.type==='unsupported-request')rows.push({id:String(e.id),role:'error',text:e.message});if(e.type==='turn-completed')rows.push({id:String(e.id),role:'status',text:e.status==='completed'?'任务已完成':e.status==='interrupted'?'任务已取消':'任务结束：'+e.status});}return <>{rows.map(r=><div className={'chat-message '+r.role} key={r.id}><div>{r.role==='user'?'你':r.role==='agent'?'Codex':r.role==='error'?'执行提示':'任务状态'}</div><pre>{r.text}</pre></div>)}</>}
-function ExecutionEvent({event:e}:{event:Event}){const item=e.item;const title=e.type==='turn-started'?'任务开始':e.type==='turn-completed'?'任务结束':e.type==='command-output'?'命令输出':e.type==='approval'?'等待用户审批':e.type==='approval-resolved'?'审批已处理':e.type==='agent-diff'?'Agent 文件差异':e.type==='agent-error'?'执行错误':item?.type==='commandExecution'?'命令执行':item?.type==='fileChange'?'文件变更':item?.type==='agentMessage'?'Agent 消息':item?.type||e.type;return <details className="execution-event"><summary><time>{new Date(e.at).toLocaleTimeString()}</time><b>{title}</b><span>{item?.status||e.phase||e.status||''}</span></summary>{item?.commandActions?.filter((a:any)=>a.type==='read').map((a:any,i:number)=><div className="read-action" key={i}>读取文件：{a.path}</div>)}{item?.command&&<pre>{item.command}</pre>}{item?.cwd&&<small>工作目录：{item.cwd}</small>}{item?.aggregatedOutput&&<pre>{item.aggregatedOutput}</pre>}{item?.exitCode!==undefined&&item?.exitCode!==null&&<small>退出码：{item.exitCode}</small>}{item?.changes?.map((c:any,i:number)=><div key={i}><b>{c.path}</b><pre>{c.diff}</pre></div>)}{e.diff&&<pre>{e.diff}</pre>}{e.text&&<pre>{e.text}</pre>}{e.message&&<pre>{e.message}</pre>}</details>}
+import {useEffect, useRef, useState} from 'react';
+import {
+  ArrowLeft,
+  ArrowUp,
+  BookOpen,
+  ChevronDown,
+  FileSearch,
+  FileText,
+  FolderOpen,
+  Image as ImageIcon,
+  Maximize2,
+  MessageSquare,
+  Minimize2,
+  PanelLeft,
+  PanelRight,
+  Plus,
+  Settings,
+  Sparkles,
+  TerminalSquare,
+  Wrench,
+  X,
+} from 'lucide-react';
+import DirectoryPicker from './DirectoryPicker';
+import {CodeEditor, FileDiff} from './editor';
+import ResearchToolsPanel, {
+  type AuditReport,
+  type CompileResult,
+  type ResearchTab,
+} from './ResearchToolsPanel';
+import SettingsModal, {type ModelStatus, type SettingsTab} from './SettingsModal';
+import {applyUiPreferences, loadUiPreferences, type UiPreferences} from './theme';
+import './ide.css';
+
+type Project = {id: string; name: string; root: string};
+type Entry = {name: string; path: string; directory: boolean; blocked: boolean};
+type FileTab = {path: string; content: string; disk: string; version: string};
+type Event = {id: number; at: string; type: string; projectId: string; sessionId?: string; [key: string]: any};
+type Session = {
+  id: string;
+  title: string;
+  projectId: string;
+  permission: string;
+  actualPermission?: string;
+  status: string;
+  events: Event[];
+};
+type Job = {id: string; command: string; status: string; code: number | null; output: string};
+type Approval = {approvalId: string; kind: string; details: any};
+
+async function api<T = any>(path: string, body?: unknown, method?: string): Promise<T> {
+  const r = await fetch('/api' + path, {
+    method: method || (body === undefined ? 'GET' : 'POST'),
+    headers: {'Content-Type': 'application/json'},
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await r.json();
+  if (!r.ok) throw Error(data.error || '请求失败');
+  return data;
+}
+const ide = (p: string, b?: unknown) => api('/ide' + p, b);
+const perm = (s: string) => (s === 'read-only' || s === 'readOnly' ? '只读' : '工作区可写');
+
+export default function Ide() {
+  const [prefs, setPrefs] = useState<UiPreferences>(() => loadUiPreferences());
+  const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth >= 820);
+  const [sidebarTab, setSidebarTab] = useState<'sessions' | 'files'>('sessions');
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerTab, setDrawerTab] = useState<ResearchTab>('editor');
+  const [drawerExpanded, setDrawerExpanded] = useState(false);
+  const [returnTab, setReturnTab] = useState<Exclude<ResearchTab, 'editor'> | null>(null);
+  const [terminalOpen, setTerminalOpen] = useState(false);
+
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [projectId, setProjectId] = useState('');
+  const [trees, setTrees] = useState<Record<string, Entry[]>>({});
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [tabs, setTabs] = useState<FileTab[]>([]);
+  const [activePath, setActivePath] = useState('');
+  const [revealLine, setRevealLine] = useState<{line: number; seq: number} | undefined>();
+  const [sessions, setSessions] = useState<Session[]>([]);
+  const [sessionId, setSessionId] = useState('');
+  const [permission, setPermission] = useState('workspace-write');
+  const [task, setTask] = useState('');
+  const [jobs, setJobs] = useState<Job[]>([]);
+  const [command, setCommand] = useState('');
+  const [terminalTab, setTerminalTab] = useState<'terminal' | 'events'>('terminal');
+  const [terminalId, setTerminalId] = useState('');
+  const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const [model, setModel] = useState<ModelStatus>({
+    available: false,
+    loggedIn: false,
+    mode: '正在检测',
+    message: '正在读取模型与 API 连接状态',
+  });
+  const [rootModal, setRootModal] = useState(false);
+  const [rootInput, setRootInput] = useState('');
+  const [preview, setPreview] = useState<any>();
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('appearance');
+  const [profile, setProfile] = useState<any>();
+  const [auditReport, setAuditReport] = useState<AuditReport>();
+  const [compileResult, setCompileResult] = useState<CompileResult>();
+
+  const [bottomHeight, setBottomHeight] = useState(250);
+  const [drawerWidth, setDrawerWidth] = useState(() =>
+    Math.min(620, Math.max(460, Math.round(window.innerWidth * 0.44))),
+  );
+  const [connection, setConnection] = useState('本地服务');
+  const [terminalConfirm, setTerminalConfirm] = useState(false);
+  const chatEnd = useRef<HTMLDivElement>(null);
+
+  const project = projects.find((p) => p.id === projectId);
+  const session = sessions.find((s) => s.id === sessionId);
+  const file = tabs.find((t) => t.path === activePath);
+  const running = session && ['running', 'canceling'].includes(session.status);
+  const activeJob = jobs.find((j) => j.id === terminalId) || jobs.at(-1);
+
+  useEffect(() => {
+    applyUiPreferences(prefs);
+  }, [prefs]);
+
+  const work = async (fn: () => Promise<void>) => {
+    setBusy(true);
+    setNotice('');
+    try {
+      await fn();
+    } catch (e) {
+      setNotice((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    void work(async () => {
+      const p = await ide('/projects');
+      setProjects(p.projects);
+      setRootInput(p.defaultRoot);
+      const previous = localStorage.getItem('local-ide-project');
+      if (p.projects.some((x: Project) => x.id === previous)) setProjectId(previous!);
+    });
+    void ide('/status')
+      .then(setModel)
+      .catch((e) => setNotice(e.message));
+    void api('/project')
+      .then((p) => setProfile(p.profile))
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (!projectId) return;
+    setTabs([]);
+    setActivePath('');
+    setPreview(undefined);
+    setExpanded(new Set());
+    setTrees({});
+    setSessions([]);
+    setSessionId('');
+    setAuditReport(undefined);
+    setCompileResult(undefined);
+    setReturnTab(null);
+    void work(async () => {
+      const [treeData, list, terminal] = await Promise.all([
+        ide('/tree?projectId=' + projectId),
+        ide('/sessions?projectId=' + projectId),
+        ide('/terminal?projectId=' + projectId),
+      ]);
+      setTrees({'': treeData});
+      setSessions(list);
+      if (list.length) setSessionId(list[0].id);
+      setJobs(terminal);
+      setTerminalId(terminal.at(-1)?.id || '');
+    });
+    const source = new EventSource('/api/ide/events?projectId=' + projectId);
+    source.onopen = () => setConnection('已连接');
+    source.onerror = () => setConnection('正在重连');
+    source.onmessage = (e) => {
+      const event = JSON.parse(e.data) as Event;
+      if (event.type === 'file-saved') setNotice(`磁盘文件已保存：${event.path}`);
+      if (event.sessionId)
+        setSessions((current) =>
+          current.map((s) => {
+            if (s.id !== event.sessionId || s.events.some((x) => x.id === event.id)) return s;
+            let status = s.status;
+            if (event.type === 'turn-started' || event.type === 'user-message') status = 'running';
+            if (event.type === 'turn-completed' || event.type === 'agent-error') status = 'idle';
+            if (event.type === 'turn-canceling') status = 'canceling';
+            return {
+              ...s,
+              status,
+              actualPermission:
+                event.type === 'session-permission' ? event.actualPermission : s.actualPermission,
+              events: [...s.events, event].slice(-1500),
+              title:
+                event.type === 'user-message' && s.title === '新会话'
+                  ? event.text.slice(0, 32)
+                  : s.title,
+            };
+          }),
+        );
+      if (event.type.startsWith('terminal-'))
+        setJobs((current) => {
+          const found = current.find((j) => j.id === event.jobId);
+          if (event.type === 'terminal-start') {
+            setTerminalId(event.jobId);
+            return found
+              ? current
+              : [
+                  ...current,
+                  {id: event.jobId, command: event.command, status: 'running', output: '', code: null},
+                ];
+          }
+          return current.map((j) =>
+            j.id !== event.jobId
+              ? j
+              : {
+                  ...j,
+                  output: event.type === 'terminal-output' ? j.output + event.text : j.output,
+                  status:
+                    event.type === 'terminal-exit'
+                      ? event.status
+                      : event.type === 'terminal-canceling'
+                        ? 'canceling'
+                        : j.status,
+                  code: event.type === 'terminal-exit' ? event.code : j.code,
+                },
+          );
+        });
+    };
+    return () => source.close();
+  }, [projectId]);
+
+  useEffect(() => {
+    if (session?.events.some((e) => ['user-message', 'agent-delta', 'agent-error'].includes(e.type))) {
+      chatEnd.current?.scrollIntoView({block: 'end'});
+    }
+  }, [session?.events.length]);
+
+  useEffect(() => {
+    const media = window.matchMedia('(max-width:760px)');
+    const change = () => {
+      if (media.matches) setSidebarOpen(false);
+    };
+    media.addEventListener('change', change);
+    return () => media.removeEventListener('change', change);
+  }, []);
+
+  const openSettings = (tab: SettingsTab) => {
+    setSettingsTab(tab);
+    setSettingsOpen(true);
+  };
+
+  const openResearchDrawer = (tab: ResearchTab) => {
+    setDrawerTab(tab);
+    setDrawerOpen(true);
+    setReturnTab(null);
+  };
+
+  const openFile = (path: string, line?: number, fromTab?: Exclude<ResearchTab, 'editor'>) =>
+    work(async () => {
+      const normalized = path.replaceAll('\\', '/').replace(/^\.\//, '');
+      if (tabs.some((t) => t.path === normalized)) {
+        setActivePath(normalized);
+        setDrawerTab('editor');
+        setDrawerOpen(true);
+        if (fromTab) setReturnTab(fromTab);
+        if (line) setRevealLine({line, seq: Date.now()});
+        if (window.innerWidth < 1100) setSidebarOpen(false);
+        return;
+      }
+      const f = await ide(
+        '/file?projectId=' + projectId + '&path=' + encodeURIComponent(normalized),
+      );
+      setTabs((current) => [...current, {...f, disk: f.content}]);
+      setActivePath(normalized);
+      setDrawerTab('editor');
+      setDrawerOpen(true);
+      if (fromTab) setReturnTab(fromTab);
+      if (line) setRevealLine({line, seq: Date.now()});
+      if (window.innerWidth < 1100) setSidebarOpen(false);
+      setPreview(undefined);
+    });
+
+  const toggle = (entry: Entry) =>
+    work(async () => {
+      if (entry.blocked) throw Error('符号链接或目录联接不会被打开。');
+      if (!entry.directory) {
+        await openFile(entry.path);
+        return;
+      }
+      if (expanded.has(entry.path)) {
+        setExpanded((s) => {
+          const n = new Set(s);
+          n.delete(entry.path);
+          return n;
+        });
+        return;
+      }
+      const list = await ide(
+        '/tree?projectId=' + projectId + '&path=' + encodeURIComponent(entry.path),
+      );
+      setTrees((t) => ({...t, [entry.path]: list}));
+      setExpanded((s) => new Set(s).add(entry.path));
+    });
+
+  const renderTree = (path = '', depth = 0): React.ReactNode =>
+    (trees[path] || []).map((e) => (
+      <div key={e.path}>
+        <button
+          className={'tree-entry ' + (activePath === e.path ? 'selected' : '')}
+          style={{paddingLeft: 12 + depth * 15}}
+          onClick={() => toggle(e)}
+          title={e.path}
+          disabled={e.blocked}
+        >
+          <span className="tree-arrow">
+            {e.directory ? (expanded.has(e.path) ? '⌄' : '›') : ' '}
+          </span>
+          <span className={e.directory ? 'folder-icon' : 'file-symbol'}>
+            {e.directory ? '▱' : fileGlyph(e.name)}
+          </span>
+          <span>{e.name}</span>
+          {e.blocked && <small>链接</small>}
+        </button>
+        {expanded.has(e.path) && renderTree(e.path, depth + 1)}
+      </div>
+    ));
+
+  const newSession = () =>
+    work(async () => {
+      const s = await ide('/sessions', {projectId, permission});
+      setSessions((list) => [...list, s]);
+      setSessionId(s.id);
+    });
+
+  const sendTask = () =>
+    work(async () => {
+      let id = sessionId;
+      if (!id) {
+        const s = await ide('/sessions', {projectId, permission});
+        setSessions((list) => [...list, s]);
+        setSessionId(s.id);
+        id = s.id;
+      }
+      const content = task;
+      setTask('');
+      await ide('/sessions/' + id + '/run', {text: content});
+    });
+
+  const refreshFile = () =>
+    work(async () => {
+      if (!file) return;
+      if (
+        file.content !== file.disk &&
+        !window.confirm('重新读取将丢弃此标签页未保存的编辑，继续吗？')
+      )
+        return;
+      const f = await ide('/file?projectId=' + projectId + '&path=' + encodeURIComponent(file.path));
+      setTabs((t) => t.map((x) => (x.path === f.path ? {...f, disk: f.content} : x)));
+      setPreview(undefined);
+    });
+
+  const approvals: Approval[] = [];
+  for (const e of session?.events || []) {
+    if (e.type === 'approval')
+      approvals.push({approvalId: e.approvalId, kind: e.kind, details: e.details});
+    if (e.type === 'approval-resolved') {
+      const i = approvals.findIndex((a) => a.approvalId === e.approvalId);
+      if (i >= 0) approvals.splice(i, 1);
+    }
+  }
+
+  const effectiveDrawerWidth = drawerExpanded
+    ? Math.max(580, Math.min(980, window.innerWidth - 420))
+    : drawerWidth;
+
+  const resize = (axis: 'vertical' | 'horizontal', event: React.PointerEvent) => {
+    event.preventDefault();
+    const start = axis === 'vertical' ? event.clientY : event.clientX;
+    const original = axis === 'vertical' ? bottomHeight : effectiveDrawerWidth;
+    const move = (e: PointerEvent) => {
+      const delta = start - (axis === 'vertical' ? e.clientY : e.clientX);
+      if (axis === 'vertical') {
+        setBottomHeight(Math.max(140, Math.min(window.innerHeight - 240, original + delta)));
+      } else {
+        setDrawerExpanded(false);
+        setDrawerWidth(Math.max(340, Math.min(window.innerWidth - 360, original + delta)));
+      }
+    };
+    const stop = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', stop);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', stop);
+  };
+
+  return (
+    <div className={'ide-app ' + (sidebarOpen ? 'sidebar-open' : 'sidebar-hidden')}>
+      <header className="ide-top">
+        <button
+          className="icon-button"
+          aria-label="切换侧栏"
+          onClick={() => setSidebarOpen(!sidebarOpen)}
+        >
+          <PanelLeft size={19} />
+        </button>
+        <div className="ide-logo">
+          <span className="logo-symbol">
+            <MessageSquare size={18} />
+          </span>
+          <b>无界</b>
+          <span className="brand-detail">Cell-free 科研 Agent</span>
+        </div>
+
+        <div className="header-project" title={project?.root || ''}>
+          {project ? project.name : '未选择项目'}
+        </div>
+
+        <div className="header-actions">
+          <button
+            className={'header-pill ' + (drawerOpen && drawerTab !== 'editor' ? 'active' : '')}
+            onClick={() =>
+              drawerOpen && drawerTab !== 'editor'
+                ? setDrawerOpen(false)
+                : openResearchDrawer('audit')
+            }
+          >
+            <Wrench size={15} />
+            <span>科研工具箱</span>
+          </button>
+
+          <a className="header-link" href="/?research=1" target="_blank" rel="noreferrer">
+            <BookOpen size={15} />
+            <span>知识库</span>
+          </a>
+
+          <button
+            className="model-trigger"
+            onClick={() => openSettings('model')}
+            title={model.message}
+          >
+            <span className={`status-dot ${model.loggedIn ? 'ok' : 'warn'}`} />
+            <span>{model.loggedIn ? model.mode : '连接模型 / API'}</span>
+            <ChevronDown size={14} />
+          </button>
+
+          <button
+            className="settings-trigger"
+            onClick={() => openSettings('appearance')}
+            aria-label="打开工作台设置"
+          >
+            <Settings size={16} />
+            <span>设置</span>
+          </button>
+
+          <button
+            className={'icon-button ' + (drawerOpen && drawerTab === 'editor' ? 'active' : '')}
+            aria-label="切换编辑器"
+            title="切换代码编辑器"
+            onClick={() => {
+              if (drawerOpen && drawerTab === 'editor') setDrawerOpen(false);
+              else {
+                setDrawerTab('editor');
+                setDrawerOpen(true);
+              }
+            }}
+          >
+            <PanelRight size={19} />
+          </button>
+        </div>
+      </header>
+
+      <div className="ide-body">
+        <aside className="explorer" data-mode={sidebarTab}>
+          <div className="sidebar-primary">
+            <button className="new-chat" onClick={newSession} disabled={!project}>
+              <Plus size={16} /> 新对话
+            </button>
+            <button onClick={() => setRootModal(true)} className="open-project">
+              <FolderOpen size={16} /> 打开本地项目
+            </button>
+          </div>
+
+          <select
+            aria-label="切换项目"
+            className="project-select"
+            value={projectId}
+            onChange={(e) => {
+              if (
+                tabs.some((t) => t.content !== t.disk) &&
+                !window.confirm('切换项目将关闭未保存的标签页，继续吗？')
+              )
+                return;
+              setProjectId(e.target.value);
+              localStorage.setItem('local-ide-project', e.target.value);
+            }}
+          >
+            <option value="">选择本地项目</option>
+            {projects.map((p) => (
+              <option value={p.id} key={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+
+          {project && (
+            <div className="root-caption" title={project.root}>
+              {project.root}
+            </div>
+          )}
+
+          <div className="explorer-tabs">
+            <button
+              className={sidebarTab === 'sessions' ? 'selected' : ''}
+              onClick={() => setSidebarTab('sessions')}
+            >
+              对话
+            </button>
+            <button
+              className={sidebarTab === 'files' ? 'selected' : ''}
+              onClick={() => setSidebarTab('files')}
+            >
+              文件
+            </button>
+          </div>
+
+          <div className="sidebar-recent">
+            <h3>最近项目</h3>
+            {projects.slice(0, 5).map((p) => (
+              <button
+                key={p.id}
+                className={p.id === projectId ? 'current' : ''}
+                title={p.root}
+                onClick={() => {
+                  setProjectId(p.id);
+                  localStorage.setItem('local-ide-project', p.id);
+                }}
+              >
+                <FolderOpen size={15} />
+                <span>{p.name}</span>
+              </button>
+            ))}
+          </div>
+
+          <div className="pane-heading files-heading">
+            项目文件
+            <button
+              title="刷新文件树"
+              onClick={() =>
+                work(async () => {
+                  setTrees({'': await ide('/tree?projectId=' + projectId)});
+                  setExpanded(new Set());
+                })
+              }
+              disabled={!project}
+            >
+              ↻
+            </button>
+          </div>
+          <div className="file-tree">
+            {project ? (
+              renderTree()
+            ) : (
+              <div className="explorer-empty">
+                打开一个本机目录
+                <br />
+                浏览并编辑真实文件
+              </div>
+            )}
+          </div>
+
+          <div className="sessions-section">
+            <div className="pane-heading">
+              Agent 会话
+              <button title="新会话" onClick={newSession} disabled={!project}>
+                ＋
+              </button>
+            </div>
+            <select
+              aria-label="新会话权限"
+              value={permission}
+              onChange={(e) => setPermission(e.target.value)}
+            >
+              <option value="workspace-write">新会话：工作区可写</option>
+              <option value="read-only">新会话：只读</option>
+            </select>
+            <div className="session-list">
+              {sessions.map((s) => (
+                <button
+                  key={s.id}
+                  className={s.id === sessionId ? 'selected' : ''}
+                  onClick={() => setSessionId(s.id)}
+                >
+                  <span>{s.status === 'running' ? '◌' : '◇'}</span>
+                  <div>
+                    {s.title}
+                    <small>
+                      {perm(s.actualPermission || s.permission)}
+                      {s.status === 'running' ? ' · 执行中' : ''}
+                    </small>
+                  </div>
+                </button>
+              ))}
+              {!sessions.length && <p>创建会话，给 Agent 一个科研任务</p>}
+            </div>
+          </div>
+        </aside>
+
+        <section className="workspace">
+          <div
+            className="workspace-top"
+            style={{
+              gridTemplateColumns: drawerOpen
+                ? `minmax(0,1fr) 5px ${effectiveDrawerWidth}px`
+                : 'minmax(0,1fr)',
+              height: terminalOpen ? `calc(100% - ${bottomHeight}px - 5px)` : '100%',
+            }}
+          >
+            <aside className="agent-pane">
+              <div className="agent-toolbar">
+                <span>{session?.title || '新科研对话'}</span>
+                {running && (
+                  <button
+                    className="danger"
+                    onClick={() =>
+                      work(async () => {
+                        await ide('/sessions/' + sessionId + '/cancel', {});
+                      })
+                    }
+                  >
+                    取消任务
+                  </button>
+                )}
+              </div>
+
+              <div className="agent-conversation">
+                {!model.loggedIn && (
+                  <div className="connection-banner">
+                    <span className="connection-dot" />
+                    <span>
+                      {model.providerMode === 'openai-compatible'
+                        ? model.message
+                        : '连接 Codex 订阅或配置 OpenAI 兼容 API 开始对话；文件、体检、编译与终端可直接使用。'}
+                    </span>
+                    <button onClick={() => openSettings('model')}>配置模型 / API</button>
+                  </div>
+                )}
+
+                {session?.events.some((e) =>
+                  ['user-message', 'agent-delta', 'agent-item', 'agent-error'].includes(e.type),
+                ) ? (
+                  <Conversation events={session.events} />
+                ) : (
+                  <div className="agent-empty">
+                    <div className="welcome-mark">
+                      <MessageSquare size={26} />
+                    </div>
+                    <h1>一起推进你的通信研究</h1>
+                    <p>
+                      读取本地论文与仿真代码，一键深度体检、隔离编译预览、MATLAB 规范出图，
+                      <br />
+                      把分析过程与审慎修改留在同一工作台里。
+                    </p>
+
+                    {project && (
+                      <div className="quick-research-bar">
+                        <button onClick={() => openResearchDrawer('audit')}>
+                          <FileSearch size={15} /> 论文一键深度体检
+                        </button>
+                        <button onClick={() => openResearchDrawer('compile')}>
+                          <FileText size={15} /> LaTeX 隔离编译预览
+                        </button>
+                        <button onClick={() => openResearchDrawer('figures')}>
+                          <ImageIcon size={15} /> MATLAB 出图规范化
+                        </button>
+                        <button onClick={() => openResearchDrawer('polish')}>
+                          <Sparkles size={15} /> 受保护替换与润色
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="task-suggestions">
+                      <button
+                        onClick={() =>
+                          setTask(
+                            '请梳理当前项目的仿真入口、参数与结果文件，说明如何复现实验，暂不修改文件。',
+                          )
+                        }
+                      >
+                        <TerminalSquare size={15} /> 梳理仿真项目
+                      </button>
+                      <button
+                        onClick={() =>
+                          setTask(
+                            '请阅读当前项目的论文和代码，核对公式符号与实现参数，先报告依据，不修改文件。',
+                          )
+                        }
+                      >
+                        <FolderOpen size={15} /> 核对论文与代码
+                      </button>
+                      <a href="/?research=1" target="_blank" rel="noreferrer">
+                        <BookOpen size={15} /> 查阅知识库
+                      </a>
+                    </div>
+
+                    {!project && (
+                      <button className="welcome-open" onClick={() => setRootModal(true)}>
+                        <FolderOpen size={16} /> 先打开一个本地项目
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {approvals.map((a) => (
+                  <div className="approval-card" key={a.approvalId}>
+                    <b>{a.kind === 'command' ? '命令执行审批' : '文件写入审批'}</b>
+                    {a.details.reason && <p>{a.details.reason}</p>}
+                    {a.details.command && <pre>{a.details.command}</pre>}
+                    {a.details.cwd && <small>目录：{a.details.cwd}</small>}
+                    {a.details.grantRoot && <small>写入范围：{a.details.grantRoot}</small>}
+                    {a.details.changes?.map((c: any, i: number) => (
+                      <details key={i} open>
+                        <summary>{c.path}</summary>
+                        <pre>{c.diff}</pre>
+                      </details>
+                    ))}
+                    <div>
+                      {[
+                        ['accept', '本次允许'],
+                        ['decline', '拒绝'],
+                        ['cancel', '取消'],
+                      ].map(([decision, title]) => (
+                        <button
+                          key={decision}
+                          className={decision === 'accept' ? 'primary' : ''}
+                          onClick={() =>
+                            work(async () => {
+                              await ide('/approvals/' + a.approvalId, {decision});
+                            })
+                          }
+                          disabled={busy}
+                        >
+                          {title}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+                <div ref={chatEnd} />
+              </div>
+
+              <div className="task-compose">
+                <div className="composer-box">
+                  <textarea
+                    aria-label="Agent 任务"
+                    value={task}
+                    onChange={(e) => setTask(e.target.value)}
+                    placeholder="描述你的科研任务，或选择一个示例…"
+                    onKeyDown={(e) => {
+                      if (
+                        (e.ctrlKey || e.metaKey) &&
+                        e.key === 'Enter' &&
+                        task.trim() &&
+                        model.loggedIn &&
+                        !running
+                      ) {
+                        e.preventDefault();
+                        void sendTask();
+                      }
+                    }}
+                  />
+                  <div className="composer-controls">
+                    <button
+                      aria-label="浏览项目文件"
+                      onClick={() => {
+                        setSidebarOpen(true);
+                        setSidebarTab('files');
+                      }}
+                    >
+                      <FolderOpen size={17} />
+                      <span>文件</span>
+                    </button>
+                    <button
+                      aria-label="切换命令终端"
+                      className={terminalOpen ? 'is-active' : ''}
+                      onClick={() => setTerminalOpen(!terminalOpen)}
+                    >
+                      <TerminalSquare size={17} />
+                      <span>终端</span>
+                    </button>
+                    <button
+                      aria-label="打开科研工具箱"
+                      className={drawerOpen && drawerTab !== 'editor' ? 'is-active' : ''}
+                      onClick={() => openResearchDrawer('audit')}
+                    >
+                      <Wrench size={16} />
+                      <span>科研工具</span>
+                    </button>
+                    <button className="composer-model" onClick={() => openSettings('model')}>
+                      <span className={`status-dot ${model.loggedIn ? 'ok' : 'warn'}`} />
+                      <span>{model.loggedIn ? model.mode : '连接模型'}</span>
+                      <ChevronDown size={13} />
+                    </button>
+                    <button
+                      className="send-button"
+                      aria-label="发送任务"
+                      title="发送任务 · Ctrl+Enter"
+                      disabled={!project || !model.loggedIn || !task.trim() || busy || !!running}
+                      onClick={sendTask}
+                    >
+                      <ArrowUp size={19} />
+                    </button>
+                  </div>
+                </div>
+                <div className="composer-caption">
+                  <span>{project ? project.name : '尚未打开本地项目'}</span>
+                  <span>
+                    {model.providerMode === 'openai-compatible'
+                      ? 'OpenAI 兼容 API 对话模式 · 原稿只读保护'
+                      : `${perm(session?.actualPermission || session?.permission || permission)} · 按需审批`}
+                  </span>
+                </div>
+              </div>
+            </aside>
+
+            <div
+              className="vertical-resizer"
+              hidden={!drawerOpen}
+              onPointerDown={(e) => resize('horizontal', e)}
+            />
+
+            <section className="editor-pane" hidden={!drawerOpen}>
+              <div className="drawer-mode-bar">
+                <div className="drawer-tabs">
+                  <button
+                    className={drawerTab === 'editor' ? 'active' : ''}
+                    onClick={() => setDrawerTab('editor')}
+                  >
+                    编辑器
+                  </button>
+                  <button
+                    className={drawerTab === 'audit' ? 'active' : ''}
+                    onClick={() => setDrawerTab('audit')}
+                  >
+                    论文体检
+                    {auditReport && <em className="tab-count">{auditReport.summary.total}</em>}
+                  </button>
+                  <button
+                    className={drawerTab === 'compile' ? 'active' : ''}
+                    onClick={() => setDrawerTab('compile')}
+                  >
+                    隔离编译
+                  </button>
+                  <button
+                    className={drawerTab === 'figures' ? 'active' : ''}
+                    onClick={() => setDrawerTab('figures')}
+                  >
+                    MATLAB 出图
+                  </button>
+                  <button
+                    className={drawerTab === 'polish' ? 'active' : ''}
+                    onClick={() => setDrawerTab('polish')}
+                  >
+                    替换/润色
+                  </button>
+                </div>
+                <div className="drawer-win-actions">
+                  <button
+                    className="icon-mini"
+                    title={drawerExpanded ? '恢复默认宽度' : '加宽右侧工作区'}
+                    onClick={() => setDrawerExpanded(!drawerExpanded)}
+                  >
+                    {drawerExpanded ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
+                  </button>
+                  <button
+                    className="icon-mini"
+                    title="收起右侧工作区"
+                    onClick={() => setDrawerOpen(false)}
+                  >
+                    <X size={16} />
+                  </button>
+                </div>
+              </div>
+
+              {drawerTab === 'editor' ? (
+                <>
+                  <div className="editor-tabs">
+                    {returnTab && (
+                      <button
+                        className="return-pill"
+                        onClick={() => {
+                          setDrawerTab(returnTab);
+                          setReturnTab(null);
+                        }}
+                      >
+                        <ArrowLeft size={13} />
+                        {returnTab === 'audit' ? '返回体检' : '返回编译'}
+                      </button>
+                    )}
+                    {tabs.map((t) => (
+                      <button
+                        key={t.path}
+                        className={t.path === activePath ? 'active' : ''}
+                        onClick={() => {
+                          setActivePath(t.path);
+                          setPreview(undefined);
+                        }}
+                      >
+                        <span className="file-symbol">{fileGlyph(t.path)}</span>
+                        <span>{t.path.split('/').pop()}</span>
+                        {t.content !== t.disk && <span className="dirty-dot">●</span>}
+                        <span
+                          className="tab-close"
+                          role="button"
+                          aria-label={'关闭 ' + t.path}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (
+                              t.content !== t.disk &&
+                              !window.confirm('关闭将丢弃未保存编辑，继续吗？')
+                            )
+                              return;
+                            setTabs((current) => current.filter((x) => x.path !== t.path));
+                            if (activePath === t.path)
+                              setActivePath(tabs.find((x) => x.path !== t.path)?.path || '');
+                          }}
+                        >
+                          ×
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                  {file ? (
+                    <>
+                      <div className="editor-path">
+                        <span title={file.path}>{file.path}</span>
+                        <button onClick={refreshFile} disabled={busy}>
+                          从磁盘重读
+                        </button>
+                        <button
+                          className="primary"
+                          disabled={busy || file.content === file.disk}
+                          onClick={() =>
+                            work(async () => {
+                              const p = await ide('/file/preview', {
+                                projectId,
+                                path: file.path,
+                                content: file.content,
+                                version: file.version,
+                              });
+                              setPreview({...p, before: file.disk});
+                            })
+                          }
+                        >
+                          检查保存差异
+                        </button>
+                      </div>
+                      {preview && preview.path === file.path ? (
+                        <>
+                          <div className="diff-actions">
+                            <span>磁盘版本 → 编辑版本</span>
+                            <button onClick={() => setPreview(undefined)}>返回编辑</button>
+                            <button
+                              className="primary"
+                              disabled={busy}
+                              onClick={() =>
+                                work(async () => {
+                                  const f = await ide('/file/apply', {
+                                    id: preview.id,
+                                    confirm: true,
+                                    projectId,
+                                  });
+                                  setTabs((list) =>
+                                    list.map((t) =>
+                                      t.path === f.path ? {...f, disk: f.content} : t,
+                                    ),
+                                  );
+                                  setPreview(undefined);
+                                  setNotice('已保存真实项目文件，修改前快照保存在应用数据目录。');
+                                })
+                              }
+                            >
+                              确认差异并保存文件
+                            </button>
+                          </div>
+                          <FileDiff
+                            before={preview.before}
+                            after={preview.content}
+                            path={file.path}
+                            theme={prefs.theme}
+                          />
+                        </>
+                      ) : (
+                        <CodeEditor
+                          path={file.path}
+                          value={file.content}
+                          revealLine={revealLine}
+                          theme={prefs.theme}
+                          onChange={(content) =>
+                            setTabs((list) =>
+                              list.map((t) => (t.path === file.path ? {...t, content} : t)),
+                            )
+                          }
+                        />
+                      )}
+                      <div className="editor-meta">
+                        <span>UTF-8</span>
+                        <span>{file.content.split('\n').length} 行</span>
+                        <span>
+                          {file.content === file.disk ? '磁盘版本已同步' : '有未保存编辑'}
+                        </span>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="editor-welcome">
+                      <h2>本地文件与差异预览</h2>
+                      <p>从左侧“文件”栏点击任意 .tex / .bib / 仿真脚本即可在此阅读和编辑，支持 LaTeX 语法高亮与快照差异保存。</p>
+                      <button
+                        className="primary"
+                        onClick={() => {
+                          setSidebarOpen(true);
+                          setSidebarTab('files');
+                        }}
+                      >
+                        浏览项目文件树
+                      </button>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <ResearchToolsPanel
+                  activeTab={drawerTab}
+                  projectId={projectId}
+                  projectName={project?.name}
+                  activeFile={file ? {path: file.path, content: file.content} : undefined}
+                  modelLoggedIn={model.loggedIn}
+                  onJumpToLocation={(filePath, line, from) => void openFile(filePath, line, from)}
+                  onApplyTextToEditor={(nextText) => {
+                    if (!file) return;
+                    setTabs((list) =>
+                      list.map((t) => (t.path === file.path ? {...t, content: nextText} : t)),
+                    );
+                    setDrawerTab('editor');
+                  }}
+                  onOpenMainTex={(texPath) => void openFile(texPath)}
+                  onOpenModelModal={() => openSettings('model')}
+                  onNotify={(msg) => setNotice(msg)}
+                  auditReport={auditReport}
+                  setAuditReport={setAuditReport}
+                  compileResult={compileResult}
+                  setCompileResult={setCompileResult}
+                />
+              )}
+            </section>
+          </div>
+
+          <div
+            className="horizontal-resizer"
+            hidden={!terminalOpen}
+            onPointerDown={(e) => resize('vertical', e)}
+          />
+
+          <section className="bottom-pane" hidden={!terminalOpen} style={{height: bottomHeight}}>
+            <div className="bottom-tabs">
+              <button
+                className={terminalTab === 'terminal' ? 'active' : ''}
+                onClick={() => setTerminalTab('terminal')}
+              >
+                命令终端
+              </button>
+              <button
+                className={terminalTab === 'events' ? 'active' : ''}
+                onClick={() => setTerminalTab('events')}
+              >
+                Agent 执行事件
+              </button>
+              <span>
+                {terminalTab === 'terminal' ? 'PowerShell · 非 PTY · 本机权限' : connection}
+              </span>
+              {terminalTab === 'terminal' && activeJob && (
+                <>
+                  <select
+                    aria-label="终端历史"
+                    value={activeJob.id}
+                    onChange={(e) => setTerminalId(e.target.value)}
+                  >
+                    {jobs.map((j, i) => (
+                      <option key={j.id} value={j.id}>
+                        命令 {i + 1} · {j.status}
+                      </option>
+                    ))}
+                  </select>
+                  {['running', 'canceling'].includes(activeJob.status) && (
+                    <button
+                      className="danger"
+                      onClick={() =>
+                        work(async () => {
+                          await ide('/terminal/' + activeJob.id + '/cancel', {});
+                        })
+                      }
+                    >
+                      取消命令
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+            {terminalTab === 'terminal' ? (
+              <>
+                <div className="terminal-output">
+                  {activeJob ? (
+                    <>
+                      <div className="terminal-command">
+                        <span>{project?.root} &gt;</span> {activeJob.command}
+                      </div>
+                      <pre>{activeJob.output || '等待进程输出…'}</pre>
+                      {!['running', 'canceling'].includes(activeJob.status) && (
+                        <div className={'exit-code ' + (activeJob.code === 0 ? 'success' : '')}>
+                          {activeJob.status} · 退出码 {activeJob.code ?? '无'}
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <div className="terminal-idle">
+                      PowerShell 命令终端 · {project?.root || '未选择项目'}
+                      <br />
+                      <span>在本机真实执行命令，工作目录绑定当前项目；不是完整交互 PTY。</span>
+                    </div>
+                  )}
+                </div>
+                <form
+                  className="terminal-input"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    setTerminalConfirm(true);
+                  }}
+                >
+                  <span>PS &gt;</span>
+                  <input
+                    aria-label="PowerShell 命令"
+                    value={command}
+                    onChange={(e) => setCommand(e.target.value)}
+                    placeholder="输入命令，例如 Get-ChildItem"
+                    disabled={!project}
+                  />
+                  <button disabled={!project || !command.trim() || busy}>运行</button>
+                </form>
+              </>
+            ) : (
+              <div className="execution-list">
+                {(session?.events || [])
+                  .filter((e) =>
+                    [
+                      'agent-item',
+                      'command-output',
+                      'agent-diff',
+                      'turn-started',
+                      'turn-completed',
+                      'agent-error',
+                      'approval',
+                      'approval-resolved',
+                    ].includes(e.type),
+                  )
+                  .map((e) => (
+                    <ExecutionEvent event={e} key={e.id} />
+                  ))}
+                {!session?.events.length && (
+                  <p>此处显示官方 Codex 或 API 模式的真实执行事件，不生成模拟工具调用。</p>
+                )}
+              </div>
+            )}
+          </section>
+        </section>
+      </div>
+
+      <footer className="ide-status">
+        <span>⌁ {connection}</span>
+        <span>{project?.root || '本地 Agent IDE'}</span>
+        <span>
+          {model.loggedIn ? model.mode : model.version || '官方 Codex'} ·{' '}
+          <b>{busy ? '处理中' : '就绪'}</b>
+        </span>
+      </footer>
+
+      {notice && (
+        <div className="ide-notice" role="status">
+          <span>{notice}</span>
+          <button onClick={() => setNotice('')}>×</button>
+        </div>
+      )}
+
+      {rootModal && (
+        <DirectoryPicker
+          initial={project?.root || rootInput}
+          recent={projects.map((p) => ({name: p.name, path: p.root}))}
+          onClose={() => setRootModal(false)}
+          onOpen={async (root) => {
+            if (
+              tabs.some((t) => t.content !== t.disk) &&
+              !window.confirm('打开另一个项目将关闭未保存标签页，继续吗？')
+            )
+              return;
+            const p = await ide('/projects', {root});
+            setProjects((list) => [p, ...list.filter((x) => x.id !== p.id)]);
+            setProjectId(p.id);
+            localStorage.setItem('local-ide-project', p.id);
+            setRootInput(p.root);
+            setRootModal(false);
+          }}
+        />
+      )}
+
+      {terminalConfirm && (
+        <div className="modal-backdrop">
+          <section className="ide-modal">
+            <div className="modal-title">
+              <h2>运行本机命令</h2>
+              <button onClick={() => setTerminalConfirm(false)}>×</button>
+            </div>
+            <p>工作目录：{project?.root}</p>
+            <pre>{command}</pre>
+            <div className="modal-help">
+              这是非 PTY 命令终端，不经过 Codex 沙箱。命令可使用你的系统权限访问其他目录；请确认命令内容。
+            </div>
+            <div className="modal-actions">
+              <button onClick={() => setTerminalConfirm(false)}>取消</button>
+              <button
+                className="primary"
+                onClick={() =>
+                  work(async () => {
+                    const j = await ide('/terminal', {projectId, command});
+                    setJobs((list) => (list.some((x) => x.id === j.id) ? list : [...list, j]));
+                    setTerminalId(j.id);
+                    setCommand('');
+                    setTerminalConfirm(false);
+                    setTerminalTab('terminal');
+                  })
+                }
+              >
+                确认并运行
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {settingsOpen && (
+        <SettingsModal
+          initialTab={settingsTab}
+          prefs={prefs}
+          onChangePrefs={setPrefs}
+          model={model}
+          onModelUpdated={(status) => setModel(status)}
+          profile={profile}
+          onProfileChange={setProfile}
+          onSaveProfile={async () => {
+            await api('/profile', profile, 'PUT');
+            setNotice('CF 研究画像已保存，未自动发送给模型。');
+          }}
+          onNotify={(msg) => setNotice(msg)}
+          onClose={() => setSettingsOpen(false)}
+        />
+      )}
+    </div>
+  );
+}
+
+function fileGlyph(name: string) {
+  const ext = name.split('.').pop()?.toLowerCase();
+  return ext === 'ts' || ext === 'tsx'
+    ? 'TS'
+    : ext === 'js'
+      ? 'JS'
+      : ext === 'py'
+        ? 'Py'
+        : ext === 'md'
+          ? 'M↓'
+          : ext === 'tex'
+            ? 'TeX'
+            : ext === 'bib'
+              ? 'Bib'
+              : ext === 'fig'
+                ? 'Fig'
+                : ext === 'pdf'
+                  ? 'PDF'
+                  : '≡';
+}
+
+function Conversation({events}: {events: Event[]}) {
+  const rows: {id: string; role: string; text: string}[] = [];
+  for (const e of events) {
+    if (e.type === 'user-message') rows.push({id: String(e.id), role: 'user', text: e.text});
+    if (e.type === 'agent-delta') {
+      let r = rows.find((x) => x.id === e.itemId);
+      if (!r) {
+        r = {id: e.itemId, role: 'agent', text: ''};
+        rows.push(r);
+      }
+      r.text += e.text;
+    }
+    if (e.type === 'agent-item' && e.item?.type === 'agentMessage' && e.phase === 'completed') {
+      const r = rows.find((x) => x.id === e.item.id);
+      if (r) r.text = e.item.text;
+      else rows.push({id: e.item.id, role: 'agent', text: e.item.text});
+    }
+    if (e.type === 'agent-error' || e.type === 'unsupported-request')
+      rows.push({id: String(e.id), role: 'error', text: e.message});
+    if (e.type === 'turn-completed')
+      rows.push({
+        id: String(e.id),
+        role: 'status',
+        text:
+          e.status === 'completed'
+            ? '任务已完成'
+            : e.status === 'interrupted'
+              ? '任务已取消'
+              : '任务结束：' + e.status,
+      });
+  }
+  return (
+    <>
+      {rows.map((r) => (
+        <div className={'chat-message ' + r.role} key={r.id}>
+          <div>
+            {r.role === 'user'
+              ? '你'
+              : r.role === 'agent'
+                ? '科研助手'
+                : r.role === 'error'
+                  ? '执行提示'
+                  : '任务状态'}
+          </div>
+          <pre>{r.text}</pre>
+        </div>
+      ))}
+    </>
+  );
+}
+
+function ExecutionEvent({event: e}: {event: Event}) {
+  const item = e.item;
+  const title =
+    e.type === 'turn-started'
+      ? '任务开始'
+      : e.type === 'turn-completed'
+        ? '任务结束'
+        : e.type === 'command-output'
+          ? '命令输出'
+          : e.type === 'approval'
+            ? '等待用户审批'
+            : e.type === 'approval-resolved'
+              ? '审批已处理'
+              : e.type === 'agent-diff'
+                ? 'Agent 文件差异'
+                : e.type === 'agent-error'
+                  ? '执行错误'
+                  : item?.type === 'commandExecution'
+                    ? '命令执行'
+                    : item?.type === 'fileChange'
+                      ? '文件变更'
+                      : item?.type === 'agentMessage'
+                        ? 'Agent 消息'
+                        : item?.type || e.type;
+  return (
+    <details className="execution-event">
+      <summary>
+        <time>{new Date(e.at).toLocaleTimeString()}</time>
+        <b>{title}</b>
+        <span>{item?.status || e.phase || e.status || ''}</span>
+      </summary>
+      {item?.commandActions
+        ?.filter((a: any) => a.type === 'read')
+        .map((a: any, i: number) => (
+          <div className="read-action" key={i}>
+            读取文件：{a.path}
+          </div>
+        ))}
+      {item?.command && <pre>{item.command}</pre>}
+      {item?.cwd && <small>工作目录：{item.cwd}</small>}
+      {item?.aggregatedOutput && <pre>{item.aggregatedOutput}</pre>}
+      {item?.exitCode !== undefined && item?.exitCode !== null && (
+        <small>退出码：{item.exitCode}</small>
+      )}
+      {item?.changes?.map((c: any, i: number) => (
+        <div key={i}>
+          <b>{c.path}</b>
+          <pre>{c.diff}</pre>
+        </div>
+      ))}
+      {e.diff && <pre>{e.diff}</pre>}
+      {e.text && <pre>{e.text}</pre>}
+      {e.message && <pre>{e.message}</pre>}
+    </details>
+  );
+}
