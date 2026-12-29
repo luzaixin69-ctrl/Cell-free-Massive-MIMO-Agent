@@ -1,5 +1,5 @@
 import {Router} from 'express';import {join} from 'node:path';import {diffLines} from 'diff';import {FileWorkspace} from './files.ts';import {EventHub} from './events.ts';import {CommandTerminal} from './terminal.ts';import {CodexTransport,CodexCodingAgent} from './agent.ts';
-import {directoryPlaces,browseDirectory} from './directories.ts';
+import {directoryPlaces,browseDirectory,pickNativeDirectory,NativePickerBusyError,type NativePickRunner} from './directories.ts';
 import {replaceTex} from './core.ts';import {protectPolish,restorePolish} from './polish.ts';
 import type {CodexAdapter} from './model.ts';
 import {ModelSettingsStore} from './llm-settings.ts';
@@ -12,8 +12,10 @@ import {
   resolveBuildPdf,
   resolveExportedFigure,
 } from './research.ts';
-export function createIde(data:string,defaultRoot:string,polishModel?:CodexAdapter,modelSettings?:ModelSettingsStore){const files=new FileWorkspace(data);const hub=new EventHub();const terminal=new CommandTerminal(files,hub);const settings=modelSettings||new ModelSettingsStore(data);const agent=new CodexCodingAgent(files,hub,new CodexTransport(defaultRoot),()=>process.env.OPENAI_API_KEY,settings);const researchDir=join(data,'research');const buildsDir=join(researchDir,'builds');const exportsDir=join(researchDir,'figure-exports');const router=Router();
+export function createIde(data:string,defaultRoot:string,polishModel?:CodexAdapter,modelSettings?:ModelSettingsStore,nativePicker:NativePickRunner=pickNativeDirectory){const files=new FileWorkspace(data);const hub=new EventHub();const terminal=new CommandTerminal(files,hub);const settings=modelSettings||new ModelSettingsStore(data);const agent=new CodexCodingAgent(files,hub,new CodexTransport(defaultRoot),()=>process.env.OPENAI_API_KEY,settings);const researchDir=join(data,'research');const buildsDir=join(researchDir,'builds');const exportsDir=join(researchDir,'figure-exports');const router=Router();
  router.get('/projects',(_req,res)=>res.json({projects:files.projects,defaultRoot}));router.post('/projects',(req,res)=>res.json(files.add(req.body.root)));
+ router.delete('/projects/:id',(req,res)=>{const id=String(req.params.id||'');const removed=files.remove(id);if(!removed)return res.status(404).json({error:'项目不存在。'});agent.removeProject(id);terminal.removeProject(id);res.json({ok:true,removed,projects:files.projects});});
+ router.post('/directories/pick-native',async(req,res)=>{try{const result=await nativePicker({initialPath:typeof req.body?.initialPath==='string'?req.body.initialPath:undefined,title:typeof req.body?.title==='string'?req.body.title:undefined});res.json(result);}catch(e){if(e instanceof NativePickerBusyError)return res.status(409).json({error:e.message,busy:true});return res.status(400).json({error:(e as Error).message});}});
  router.get('/model-config',(_req,res)=>res.json(agent.apiConfiguration()));router.post('/login/api',async(_req,res)=>{const r=await agent.loginApi();if(polishModel){try{await polishModel.loginApi();}catch{}}res.json(r);});
  router.get('/settings/model',(_req,res)=>res.json(settings.getPublic()));
  router.put('/settings/model',async(req,res)=>{const updated=settings.update(req.body||{});const status=await agent.status();res.json({settings:updated,status});});

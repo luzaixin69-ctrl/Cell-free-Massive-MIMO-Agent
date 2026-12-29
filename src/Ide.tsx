@@ -7,7 +7,9 @@ import {
   FileSearch,
   FileText,
   FolderOpen,
+  FolderSearch,
   Image as ImageIcon,
+  Loader2,
   Maximize2,
   MessageSquare,
   Minimize2,
@@ -17,6 +19,7 @@ import {
   Settings,
   Sparkles,
   TerminalSquare,
+  Trash2,
   Wrench,
   X,
 } from 'lucide-react';
@@ -57,7 +60,7 @@ async function api<T = any>(path: string, body?: unknown, method?: string): Prom
   if (!r.ok) throw Error(data.error || '请求失败');
   return data;
 }
-const ide = (p: string, b?: unknown) => api('/ide' + p, b);
+const ide = (p: string, b?: unknown, method?: string) => api('/ide' + p, b, method);
 const perm = (s: string) => (s === 'read-only' || s === 'readOnly' ? '只读' : '工作区可写');
 
 export default function Ide() {
@@ -96,6 +99,9 @@ export default function Ide() {
   });
   const [rootModal, setRootModal] = useState(false);
   const [rootInput, setRootInput] = useState('');
+  const [pickingNative, setPickingNative] = useState(false);
+  const [projectToDelete, setProjectToDelete] = useState<Project | null>(null);
+  const [removingProject, setRemovingProject] = useState(false);
   const [preview, setPreview] = useState<any>();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('appearance');
@@ -121,9 +127,9 @@ export default function Ide() {
     applyUiPreferences(prefs);
   }, [prefs]);
 
-  const work = async (fn: () => Promise<void>) => {
+  const work = async (fn: () => Promise<void>, preserveNotice = false) => {
     setBusy(true);
-    setNotice('');
+    if (!preserveNotice) setNotice('');
     try {
       await fn();
     } catch (e) {
@@ -150,7 +156,6 @@ export default function Ide() {
   }, []);
 
   useEffect(() => {
-    if (!projectId) return;
     setTabs([]);
     setActivePath('');
     setPreview(undefined);
@@ -158,9 +163,15 @@ export default function Ide() {
     setTrees({});
     setSessions([]);
     setSessionId('');
+    setJobs([]);
+    setTerminalId('');
     setAuditReport(undefined);
     setCompileResult(undefined);
     setReturnTab(null);
+    if (!projectId) {
+      setDrawerOpen(false);
+      return;
+    }
     void work(async () => {
       const [treeData, list, terminal] = await Promise.all([
         ide('/tree?projectId=' + projectId),
@@ -172,7 +183,7 @@ export default function Ide() {
       if (list.length) setSessionId(list[0].id);
       setJobs(terminal);
       setTerminalId(terminal.at(-1)?.id || '');
-    });
+    }, true);
     const source = new EventSource('/api/ide/events?projectId=' + projectId);
     source.onopen = () => setConnection('已连接');
     source.onerror = () => setConnection('正在重连');
@@ -250,6 +261,79 @@ export default function Ide() {
   const openSettings = (tab: SettingsTab) => {
     setSettingsTab(tab);
     setSettingsOpen(true);
+  };
+
+  const selectProject = (nextId: string) => {
+    if (nextId === projectId) return;
+    if (
+      tabs.some((t) => t.content !== t.disk) &&
+      !window.confirm('切换项目将关闭未保存的标签页，继续吗？')
+    )
+      return;
+    setProjectId(nextId);
+    if (nextId) localStorage.setItem('local-ide-project', nextId);
+    else localStorage.removeItem('local-ide-project');
+  };
+
+  const openProjectByPath = async (root: string) => {
+    if (
+      tabs.some((t) => t.content !== t.disk) &&
+      !window.confirm('打开另一个项目将关闭未保存标签页，继续吗？')
+    )
+      return false;
+    const p = await ide('/projects', {root});
+    setProjects((list) => [p, ...list.filter((x) => x.id !== p.id)]);
+    setProjectId(p.id);
+    localStorage.setItem('local-ide-project', p.id);
+    setRootInput(p.root);
+    return true;
+  };
+
+  const openProjectNative = async () => {
+    if (pickingNative) return;
+    setPickingNative(true);
+    setNotice('');
+    try {
+      const picked = await ide('/directories/pick-native', {
+        initialPath: project?.root || rootInput || undefined,
+      });
+      if (picked?.cancelled || !picked?.path) return;
+      await openProjectByPath(picked.path);
+    } catch (e) {
+      setNotice((e as Error).message);
+    } finally {
+      setPickingNative(false);
+    }
+  };
+
+  const confirmRemoveProject = async () => {
+    if (!projectToDelete || removingProject) return;
+    const target = projectToDelete;
+    setRemovingProject(true);
+    setNotice('');
+    try {
+      const res = await ide('/projects/' + encodeURIComponent(target.id), undefined, 'DELETE');
+      const nextList: Project[] = Array.isArray(res?.projects)
+        ? res.projects
+        : projects.filter((x) => x.id !== target.id);
+      setProjects(nextList);
+      if (target.id === projectId) {
+        const nextProject = nextList[0];
+        if (nextProject) {
+          setProjectId(nextProject.id);
+          localStorage.setItem('local-ide-project', nextProject.id);
+        } else {
+          setProjectId('');
+          localStorage.removeItem('local-ide-project');
+        }
+      }
+      setProjectToDelete(null);
+      setNotice(`已从工作台移除「${target.name}」，电脑硬盘上的本地文件未受影响。`);
+    } catch (e) {
+      setNotice((e as Error).message);
+    } finally {
+      setRemovingProject(false);
+    }
   };
 
   const openResearchDrawer = (tab: ResearchTab) => {
@@ -415,8 +499,29 @@ export default function Ide() {
           <span className="brand-detail">Cell-free 科研 Agent</span>
         </div>
 
-        <div className="header-project" title={project?.root || ''}>
-          {project ? project.name : '未选择项目'}
+        <div className="header-project-group">
+          <div className="header-project" title={project?.root || ''}>
+            {project ? project.name : '未选择项目'}
+          </div>
+          <button
+            className="header-open-btn"
+            onClick={() => void openProjectNative()}
+            disabled={pickingNative}
+            title="调用 Windows 原生窗口选择本地项目文件夹"
+          >
+            {pickingNative ? <Loader2 size={14} className="spin" /> : <FolderOpen size={14} />}
+            <span>{pickingNative ? '请在系统窗口选择文件夹...' : '打开本地项目'}</span>
+          </button>
+          <button
+            className="header-browse-fallback"
+            onClick={() => setRootModal(true)}
+            disabled={pickingNative}
+            title="手动输入路径或使用内置目录浏览器"
+            aria-label="手动输入或内置浏览目录"
+          >
+            <FolderSearch size={13} />
+            <span>手动输入/内置浏览</span>
+          </button>
         </div>
 
         <div className="header-actions">
@@ -479,32 +584,51 @@ export default function Ide() {
             <button className="new-chat" onClick={newSession} disabled={!project}>
               <Plus size={16} /> 新对话
             </button>
-            <button onClick={() => setRootModal(true)} className="open-project">
-              <FolderOpen size={16} /> 打开本地项目
+            <button
+              onClick={() => void openProjectNative()}
+              className="open-project"
+              disabled={pickingNative}
+              title="弹出 Windows 原生选择文件夹窗口"
+            >
+              {pickingNative ? <Loader2 size={16} className="spin" /> : <FolderOpen size={16} />}
+              <span>{pickingNative ? '请在系统窗口选择文件夹...' : '打开本地项目'}</span>
+            </button>
+            <button
+              onClick={() => setRootModal(true)}
+              className="fallback-browse-btn"
+              disabled={pickingNative}
+              title="手动输入路径或使用内置目录浏览"
+            >
+              <FolderSearch size={13} />
+              <span>手动输入/内置浏览</span>
             </button>
           </div>
 
-          <select
-            aria-label="切换项目"
-            className="project-select"
-            value={projectId}
-            onChange={(e) => {
-              if (
-                tabs.some((t) => t.content !== t.disk) &&
-                !window.confirm('切换项目将关闭未保存的标签页，继续吗？')
-              )
-                return;
-              setProjectId(e.target.value);
-              localStorage.setItem('local-ide-project', e.target.value);
-            }}
-          >
-            <option value="">选择本地项目</option>
-            {projects.map((p) => (
-              <option value={p.id} key={p.id}>
-                {p.name}
-              </option>
-            ))}
-          </select>
+          <div className="project-switcher-row">
+            <select
+              aria-label="切换项目"
+              className="project-select"
+              value={projectId}
+              onChange={(e) => selectProject(e.target.value)}
+            >
+              <option value="">选择本地项目</option>
+              {projects.map((p) => (
+                <option value={p.id} key={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+            {project && (
+              <button
+                className="project-remove-btn"
+                title="从工作台移除当前项目（不删除硬盘文件）"
+                aria-label={`移除当前项目 ${project.name}`}
+                onClick={() => setProjectToDelete(project)}
+              >
+                <Trash2 size={14} />
+              </button>
+            )}
+          </div>
 
           {project && (
             <div className="root-caption" title={project.root}>
@@ -529,20 +653,38 @@ export default function Ide() {
 
           <div className="sidebar-recent">
             <h3>最近项目</h3>
-            {projects.slice(0, 5).map((p) => (
-              <button
-                key={p.id}
-                className={p.id === projectId ? 'current' : ''}
-                title={p.root}
-                onClick={() => {
-                  setProjectId(p.id);
-                  localStorage.setItem('local-ide-project', p.id);
-                }}
-              >
-                <FolderOpen size={15} />
-                <span>{p.name}</span>
-              </button>
-            ))}
+            {projects.length === 0 ? (
+              <p className="recent-empty-hint">暂无项目，点击上方打开本地目录</p>
+            ) : (
+              <div className="recent-project-list">
+                {projects.map((p) => (
+                  <div
+                    key={p.id}
+                    className={'recent-project-row ' + (p.id === projectId ? 'current' : '')}
+                  >
+                    <button
+                      className="recent-project-open"
+                      title={p.root}
+                      onClick={() => selectProject(p.id)}
+                    >
+                      <FolderOpen size={15} />
+                      <span>{p.name}</span>
+                    </button>
+                    <button
+                      className="recent-project-remove"
+                      title="仅从工作台移除（不删除硬盘文件）"
+                      aria-label={`移除项目 ${p.name}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setProjectToDelete(p);
+                      }}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           <div className="pane-heading files-heading">
@@ -707,9 +849,65 @@ export default function Ide() {
                     </div>
 
                     {!project && (
-                      <button className="welcome-open" onClick={() => setRootModal(true)}>
-                        <FolderOpen size={16} /> 先打开一个本地项目
-                      </button>
+                      <div className="welcome-open-actions">
+                        <button
+                          className="welcome-open"
+                          onClick={() => void openProjectNative()}
+                          disabled={pickingNative}
+                        >
+                          {pickingNative ? (
+                            <Loader2 size={16} className="spin" />
+                          ) : (
+                            <FolderOpen size={16} />
+                          )}
+                          <span>
+                            {pickingNative ? '请在系统窗口选择文件夹...' : '打开本地项目'}
+                          </span>
+                        </button>
+                        <button
+                          className="welcome-fallback-btn"
+                          onClick={() => setRootModal(true)}
+                          disabled={pickingNative}
+                        >
+                          <FolderSearch size={14} />
+                          <span>手动输入/内置浏览</span>
+                        </button>
+                      </div>
+                    )}
+
+                    {!project && projects.length > 0 && (
+                      <div className="welcome-recent">
+                        <div className="welcome-recent-head">
+                          <h3>最近项目</h3>
+                          <small>点击卡片进入工作台，移除仅清理列表不删硬盘文件</small>
+                        </div>
+                        <div className="welcome-recent-grid">
+                          {projects.map((p) => (
+                            <div className="welcome-project-card" key={p.id}>
+                              <button
+                                className="welcome-card-main"
+                                onClick={() => selectProject(p.id)}
+                                title={p.root}
+                              >
+                                <div className="welcome-card-title">
+                                  <FolderOpen size={16} />
+                                  <strong>{p.name}</strong>
+                                </div>
+                                <span className="welcome-card-path">{p.root}</span>
+                              </button>
+                              <button
+                                className="welcome-card-remove"
+                                title="仅从工作台移除，不删除电脑硬盘文件"
+                                aria-label={`移除最近项目 ${p.name}`}
+                                onClick={() => setProjectToDelete(p)}
+                              >
+                                <Trash2 size={13} />
+                                <span>移除</span>
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
                     )}
                   </div>
                 )}
@@ -1198,19 +1396,60 @@ export default function Ide() {
           recent={projects.map((p) => ({name: p.name, path: p.root}))}
           onClose={() => setRootModal(false)}
           onOpen={async (root) => {
-            if (
-              tabs.some((t) => t.content !== t.disk) &&
-              !window.confirm('打开另一个项目将关闭未保存标签页，继续吗？')
-            )
-              return;
-            const p = await ide('/projects', {root});
-            setProjects((list) => [p, ...list.filter((x) => x.id !== p.id)]);
-            setProjectId(p.id);
-            localStorage.setItem('local-ide-project', p.id);
-            setRootInput(p.root);
-            setRootModal(false);
+            const opened = await openProjectByPath(root);
+            if (opened) setRootModal(false);
           }}
         />
+      )}
+
+      {projectToDelete && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!removingProject) setProjectToDelete(null);
+          }}
+        >
+          <section
+            className="ide-modal remove-project-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="remove-project-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-title">
+              <h2 id="remove-project-title">从工作台移除项目</h2>
+              <button
+                onClick={() => setProjectToDelete(null)}
+                disabled={removingProject}
+                aria-label="关闭确认窗口"
+              >
+                ×
+              </button>
+            </div>
+            <p className="remove-project-desc">
+              确认将项目 <strong>{projectToDelete.name}</strong> 从工作台列表中移除吗？
+            </p>
+            <div className="remove-project-path" title={projectToDelete.root}>
+              {projectToDelete.root}
+            </div>
+            <div className="remove-safety-note">
+              <strong>仅从工作台列表移除，不会删除电脑硬盘上的本地文件。</strong>
+              <span>原文件夹中的论文、代码与实验数据将保持原样，后续可随时重新打开。</span>
+            </div>
+            <div className="modal-actions">
+              <button onClick={() => setProjectToDelete(null)} disabled={removingProject}>
+                取消
+              </button>
+              <button
+                className="danger-solid"
+                onClick={() => void confirmRemoveProject()}
+                disabled={removingProject}
+              >
+                {removingProject ? '正在移除…' : '确认移除'}
+              </button>
+            </div>
+          </section>
+        </div>
       )}
 
       {terminalConfirm && (
