@@ -201,6 +201,9 @@
 }
 
 :root {
+  --chat-font-size: calc(var(--font-size-base) * 0.865);
+  --chat-code-font-size: max(11.5px, calc(var(--font-size-base) * 0.78125));
+  --chat-line-height: 1.58;
   font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
   font-size: var(--font-size-base);
   line-height: 1.55;
@@ -951,16 +954,16 @@ code {
 .composer-box:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .composer-box > textarea {
   width: 100%;
-  height: 78px;
-  min-height: 62px;
+  height: 70px;
+  min-height: 56px;
   max-height: 200px;
   padding: 4px 2px;
   border: 0;
   resize: vertical;
   outline: 0 !important;
   background: transparent;
-  font-size: var(--font-size-base);
-  line-height: 1.75;
+  font-size: var(--chat-font-size);
+  line-height: var(--chat-line-height);
   color: var(--text);
 }
 .composer-box > textarea::placeholder { color: var(--text-muted); }
@@ -1043,53 +1046,248 @@ code {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 15px;
+  gap: 6px 14px;
   margin: 7px auto 0;
   font-size: 12px;
   color: var(--text-muted);
   padding: 0 4px;
   flex-wrap: wrap;
 }
-.composer-caption > span:first-child { max-width: 35%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.composer-caption > span:first-child { max-width: 30%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.composer-shortcut-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
 .perm-hint.read-only { color: var(--warn); }
 .perm-hint.workspace-write { color: var(--accent-text); }
 
 /* Chat messages */
-.chat-message { max-width: 780px; width: 100%; margin: 8px auto 20px; }
-.chat-message > div { font-size: 12px; color: var(--text-muted); font-weight: 600; margin-bottom: 6px; }
-.chat-message pre {
-  font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif;
-  font-size: var(--font-size-base);
-  line-height: 1.8;
+.chat-message { max-width: 780px; width: 100%; margin: 4px auto 14px; flex-shrink: 0; }
+.chat-message > .chat-role {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  font-weight: 600;
+  margin-bottom: 4px;
+  letter-spacing: 0.01em;
+}
+.chat-message pre.chat-plain {
+  margin: 0;
+  font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+  font-size: var(--chat-font-size);
+  line-height: var(--chat-line-height);
   color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 .chat-message.user {
   max-width: 620px;
   width: auto;
-  min-width: 140px;
-  margin-left: auto;
-  margin-right: 0;
-  padding: 12px 16px;
+  min-width: 120px;
+  margin: 4px 0 12px auto;
+  padding: 9px 14px;
   background: var(--surface-subtle);
   border: 1px solid var(--border);
-  border-radius: 14px;
+  border-radius: 13px;
 }
-.chat-message.error { border-left: 3px solid var(--danger); padding-left: 14px; }
-.chat-message.error pre { color: var(--danger); }
-.chat-message.status pre { font-size: 12px; color: var(--text-muted); }
+.chat-message.user > .chat-role { margin-bottom: 3px; }
+.chat-message.error { border-left: 3px solid var(--danger); padding-left: 12px; }
+.chat-message.error pre.chat-plain { color: var(--danger); }
+.chat-message.status { margin: 2px auto 10px; }
+.chat-message.status pre.chat-plain { font-size: 12px; line-height: 1.45; color: var(--text-muted); }
 .chat-message.notice {
   display: flex;
   align-items: flex-start;
-  gap: 9px;
-  padding: 11px 14px;
-  border-radius: 10px;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 9px;
   background: var(--warn-bg);
   border: 1px solid var(--warn-border);
   color: var(--warn);
-  font-size: 13px;
-  line-height: 1.65;
+  font-size: 12.5px;
+  line-height: 1.55;
 }
 .chat-message.notice svg { flex-shrink: 0; margin-top: 2px; }
+
+/* Safe Markdown rendering in chat replies */
+.md-content {
+  font-size: var(--chat-font-size);
+  line-height: var(--chat-line-height);
+  color: var(--text);
+  word-break: break-word;
+}
+.md-content > :first-child { margin-top: 0; }
+.md-content > :last-child { margin-bottom: 0; }
+.md-p {
+  margin: 0 0 8px;
+  color: var(--text);
+  line-height: var(--chat-line-height);
+}
+.md-h {
+  margin: 12px 0 6px;
+  font-weight: 650;
+  color: var(--text);
+  line-height: 1.38;
+}
+.md-h1 {
+  font-size: 1.22em;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+}
+.md-h2 { font-size: 1.13em; }
+.md-h3 { font-size: 1.05em; }
+.md-h4, .md-h5, .md-h6 { font-size: 1em; }
+.md-list {
+  margin: 4px 0 9px;
+  padding-left: 20px;
+}
+.md-list li {
+  margin: 2px 0;
+  line-height: var(--chat-line-height);
+  color: var(--text);
+}
+.md-list li > .md-list { margin: 3px 0; }
+.md-list li > .md-code-block { margin: 6px 0; }
+.md-quote {
+  margin: 6px 0 10px;
+  padding: 5px 12px;
+  border-left: 3px solid var(--accent-border);
+  background: var(--surface-subtle);
+  border-radius: 0 7px 7px 0;
+  color: var(--text-secondary);
+}
+.md-quote > :first-child { margin-top: 0; }
+.md-quote > :last-child { margin-bottom: 0; }
+.md-quote .md-p { color: var(--text-secondary); }
+.md-hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 10px 0;
+}
+.md-inline-code {
+  font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  font-size: 0.9em;
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+.md-code-block {
+  margin: 8px 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--code-bg);
+  overflow: hidden;
+}
+.md-code-block.is-streaming {
+  border-color: var(--accent-border);
+}
+.md-code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px;
+  background: var(--surface-subtle);
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.md-code-lang {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-family: "Cascadia Code", Consolas, monospace;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.md-code-streaming {
+  font-style: normal;
+  font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--accent-text);
+}
+.md-code-copy {
+  min-height: 22px;
+  padding: 2px 7px;
+  font-size: 11.5px;
+  gap: 4px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+}
+.md-code-copy:hover:not(:disabled) {
+  background: var(--bg-elevated);
+  border-color: var(--border);
+  color: var(--text);
+}
+.md-code-copy.copied {
+  color: var(--ok);
+  background: var(--ok-bg);
+  border-color: var(--ok-border);
+}
+.md-code-pre {
+  margin: 0;
+  padding: 10px 12px;
+  overflow-x: auto;
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
+  font-family: "Cascadia Code", "JetBrains Mono", Consolas, "Courier New", monospace;
+  font-size: var(--chat-code-font-size);
+  line-height: 1.5;
+  tab-size: 4;
+  color: var(--text);
+  background: transparent;
+}
+.md-code-pre > code {
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  white-space: pre;
+}
+.md-table-wrap {
+  margin: 8px 0 10px;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-elevated);
+}
+.md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.94em;
+  line-height: 1.5;
+}
+.md-table th,
+.md-table td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+  color: var(--text);
+}
+.md-table th:last-child,
+.md-table td:last-child { border-right: 0; }
+.md-table tr:last-child td { border-bottom: 0; }
+.md-table th {
+  background: var(--surface-subtle);
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+}
+.md-table tbody tr:nth-child(even) {
+  background: var(--code-bg);
+}
 
 /* Tool Call Step Cards */
 .tool-step-card {
@@ -1101,6 +1299,7 @@ code {
   background: var(--bg-elevated);
   overflow: hidden;
   font-size: 13px;
+  flex-shrink: 0;
 }
 .tool-step-card.status-inProgress { border-color: var(--accent-border); }
 .tool-step-card.status-error { border-color: var(--danger-border); }
@@ -1223,6 +1422,7 @@ code {
   border: 1.5px solid var(--warn-border);
   border-radius: 12px;
   padding: 15px 16px;
+  flex-shrink: 0;
 }
 .approval-card-head {
   display: flex;

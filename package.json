@@ -8,7 +8,7 @@
     "server": "tsx server/index.ts",
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
-    "test": "tsx --test server/core.test.ts server/ide.test.ts server/directories.test.ts server/llm-settings.test.ts server/research.test.ts server/agent-tools.test.ts",
+    "test": "tsx --test server/core.test.ts server/ide.test.ts server/directories.test.ts server/llm-settings.test.ts server/research.test.ts server/agent-tools.test.ts src/markdown.test.ts",
     "smoke:directories": "tsx server/directory-smoke.ts",
     "smoke:lifecycle": "tsx server/lifecycle-smoke.ts",
     "smoke:ide": "tsx server/ide-smoke.ts",

@@ -33,6 +33,8 @@ import {
 } from 'lucide-react';
 import DirectoryPicker from './DirectoryPicker';
 import {CodeEditor, FileDiff} from './editor';
+import {shouldSubmitOnEnter} from './composer-keys';
+import MarkdownMessage from './MarkdownMessage';
 import ResearchToolsPanel, {
   type AuditReport,
   type CompileResult,
@@ -126,6 +128,9 @@ export default function Ide() {
   const chatEnd = useRef<HTMLDivElement>(null);
   const tabsRef = useRef<FileTab[]>([]);
   const expandedRef = useRef<Set<string>>(new Set());
+  const composingRef = useRef(false);
+  const lastCompositionEndRef = useRef(0);
+  const sendingRef = useRef(false);
   tabsRef.current = tabs;
   expandedRef.current = expanded;
 
@@ -533,19 +538,29 @@ export default function Ide() {
     }, true);
   };
 
-  const sendTask = () =>
-    work(async () => {
-      let id = sessionId;
-      if (!id) {
-        const s = await ide('/sessions', {projectId, permission});
-        setSessions((list) => [...list, s]);
-        setSessionId(s.id);
-        id = s.id;
+  const sendTask = () => {
+    const trimmed = task.trim();
+    if (!projectId || !model.loggedIn || !trimmed || busy || running || sendingRef.current) {
+      return Promise.resolve();
+    }
+    sendingRef.current = true;
+    return work(async () => {
+      try {
+        let id = sessionId;
+        if (!id) {
+          const s = await ide('/sessions', {projectId, permission});
+          setSessions((list) => [...list, s]);
+          setSessionId(s.id);
+          id = s.id;
+        }
+        const content = task;
+        setTask('');
+        await ide('/sessions/' + id + '/run', {text: content});
+      } finally {
+        sendingRef.current = false;
       }
-      const content = task;
-      setTask('');
-      await ide('/sessions/' + id + '/run', {text: content});
     });
+  };
 
   const refreshFile = () =>
     work(async () => {
@@ -1115,18 +1130,37 @@ export default function Ide() {
                     aria-label="Agent 任务"
                     value={task}
                     onChange={(e) => setTask(e.target.value)}
-                    placeholder="描述你的科研任务，例如：查看当前项目目录结构、阅读 Main_Document.tex 或修改仿真参数…"
+                    placeholder="描述你的科研任务，例如：查看项目目录结构、阅读论文或修改仿真参数…（Enter 发送，Shift + Enter 换行）"
+                    onCompositionStart={() => {
+                      composingRef.current = true;
+                    }}
+                    onCompositionEnd={() => {
+                      composingRef.current = false;
+                      lastCompositionEndRef.current = performance.now();
+                    }}
                     onKeyDown={(e) => {
+                      const native = e.nativeEvent as KeyboardEvent;
+                      const justEndedComposition =
+                        !composingRef.current &&
+                        lastCompositionEndRef.current > 0 &&
+                        performance.now() - lastCompositionEndRef.current < 40;
                       if (
-                        (e.ctrlKey || e.metaKey) &&
-                        e.key === 'Enter' &&
-                        task.trim() &&
-                        model.loggedIn &&
-                        !running
+                        !shouldSubmitOnEnter({
+                          key: e.key,
+                          shiftKey: e.shiftKey,
+                          ctrlKey: e.ctrlKey,
+                          altKey: e.altKey,
+                          metaKey: e.metaKey,
+                          isComposing: native.isComposing,
+                          keyCode: native.keyCode || e.keyCode,
+                          composing: composingRef.current || justEndedComposition,
+                        })
                       ) {
-                        e.preventDefault();
-                        void sendTask();
+                        return;
                       }
+                      e.preventDefault();
+                      if (!project || !model.loggedIn || !task.trim() || busy || running) return;
+                      void sendTask();
                     }}
                   />
                   <div className="composer-controls">
@@ -1197,9 +1231,9 @@ export default function Ide() {
                     <button
                       className="send-button"
                       aria-label="发送任务"
-                      title="发送任务 · Ctrl+Enter"
+                      title="Enter 发送，Shift + Enter 换行"
                       disabled={!project || !model.loggedIn || !task.trim() || busy || !!running}
-                      onClick={sendTask}
+                      onClick={() => void sendTask()}
                     >
                       <ArrowUp size={19} />
                     </button>
@@ -1207,6 +1241,7 @@ export default function Ide() {
                 </div>
                 <div className="composer-caption">
                   <span>{project ? project.name : '尚未打开本地项目'}</span>
+                  <span className="composer-shortcut-hint">Enter 发送，Shift + Enter 换行</span>
                   <span className={`perm-hint ${effectivePermission}`}>
                     {effectivePermission === 'read-only'
                       ? '只读模式：可浏览和阅读本地文件；切换到“允许写入”后可经你审批修改本地文件'
@@ -1928,7 +1963,7 @@ function Conversation({
 
         return (
           <div className={'chat-message ' + r.role} key={r.id}>
-            <div>
+            <div className="chat-role">
               {r.role === 'user'
                 ? '你'
                 : r.role === 'agent'
@@ -1937,7 +1972,11 @@ function Conversation({
                     ? '执行提示'
                     : '任务状态'}
             </div>
-            <pre>{r.text}</pre>
+            {r.role === 'agent' ? (
+              <MarkdownMessage text={r.text} />
+            ) : (
+              <pre className="chat-plain">{r.text}</pre>
+            )}
           </div>
         );
       })}
