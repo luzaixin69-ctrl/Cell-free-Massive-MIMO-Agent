@@ -4,9 +4,11 @@ import {
   ArrowLeft,
   ArrowUp,
   BookOpen,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Copy,
   FileCode2,
   FileSearch,
   FileText,
@@ -26,6 +28,7 @@ import {
   Settings,
   ShieldAlert,
   Sparkles,
+  Square,
   TerminalSquare,
   Trash2,
   Wrench,
@@ -35,7 +38,14 @@ import {
 import DirectoryPicker from './DirectoryPicker';
 import {CodeEditor, FileDiff} from './editor';
 import {shouldSubmitOnEnter} from './composer-keys';
-import MarkdownMessage from './MarkdownMessage';
+import {
+  buildConversationTurns,
+  formatTurnClock,
+  formatTurnHeaderSummary,
+  type AssistantTurn,
+  type ToolStepEntry,
+} from './conversation-turns';
+import MarkdownMessage, {copyTextToClipboard} from './MarkdownMessage';
 import ResearchToolsPanel, {
   type AuditReport,
   type CompileResult,
@@ -789,61 +799,62 @@ export default function Ide() {
   return (
     <div className={'ide-app ' + (sidebarOpen ? 'sidebar-open' : 'sidebar-hidden')}>
       <header className="ide-top">
-        <button
-          className="icon-button"
-          aria-label="切换侧栏"
-          onClick={() => setSidebarOpen(!sidebarOpen)}
-        >
-          <PanelLeft size={19} />
-        </button>
-        <div className="ide-logo">
-          <span className="logo-symbol">
-            <MessageSquare size={18} />
-          </span>
-          <b>无界</b>
-          <span className="brand-detail">Cell-free 科研 Agent</span>
-        </div>
-
-        <div className="header-project-group">
-          <div className="header-project" title={project?.root || ''}>
-            {project ? project.name : '未选择项目'}
-          </div>
+        <div className="header-left">
           <button
-            className="header-open-btn"
+            className="icon-button"
+            aria-label="切换侧栏"
+            title={sidebarOpen ? '收起侧栏' : '展开侧栏'}
+            onClick={() => setSidebarOpen(!sidebarOpen)}
+          >
+            <PanelLeft size={17} />
+          </button>
+
+          <button
+            type="button"
+            className="header-project-crumb"
+            title={project ? `${project.root}（点击切换或打开本地项目）` : '点击打开本地项目文件夹'}
             onClick={() => void openProjectNative()}
             disabled={pickingNative}
-            title="调用 Windows 原生窗口选择本地项目文件夹"
           >
             {pickingNative ? <Loader2 size={14} className="spin" /> : <FolderOpen size={14} />}
-            <span>{pickingNative ? '请在系统窗口选择文件夹...' : '打开本地项目'}</span>
+            <span className="crumb-project">{project ? project.name : '打开本地项目'}</span>
+            {project && session?.title && session.title !== '新会话' && (
+              <>
+                <span className="crumb-sep">/</span>
+                <span className="crumb-session">{session.title}</span>
+              </>
+            )}
           </button>
-          <button
-            className="header-browse-fallback"
-            onClick={() => setRootModal(true)}
-            disabled={pickingNative}
-            title="手动输入路径或使用内置目录浏览器"
-            aria-label="手动输入或内置浏览目录"
-          >
-            <FolderSearch size={13} />
-            <span>手动输入/内置浏览</span>
-          </button>
+
+          {connection === '正在重连' && (
+            <span className="header-conn-warn" role="status">
+              <Loader2 size={12} className="spin" /> 重连中
+            </span>
+          )}
         </div>
 
         <div className="header-actions">
           <button
-            className={'header-pill ' + (drawerOpen && drawerTab !== 'editor' ? 'active' : '')}
+            className={'header-ghost-btn ' + (drawerOpen && drawerTab !== 'editor' ? 'active' : '')}
             onClick={() =>
               drawerOpen && drawerTab !== 'editor'
                 ? setDrawerOpen(false)
                 : openResearchDrawer('audit')
             }
+            title="论文体检、隔离编译、MATLAB 出图与受保护润色"
           >
-            <Wrench size={15} />
-            <span>科研工具箱</span>
+            <Wrench size={14} />
+            <span>科研工具</span>
           </button>
 
-          <a className="header-link" href="/?research=1" target="_blank" rel="noreferrer">
-            <BookOpen size={15} />
+          <a
+            className="header-link"
+            href="/?research=1"
+            target="_blank"
+            rel="noreferrer"
+            title="打开文献知识库与领域问答"
+          >
+            <BookOpen size={14} />
             <span>知识库</span>
           </a>
 
@@ -853,23 +864,22 @@ export default function Ide() {
             title={model.message}
           >
             <span className={`status-dot ${model.loggedIn ? 'ok' : 'warn'}`} />
-            <span>{model.loggedIn ? model.mode : '连接模型 / API'}</span>
-            <ChevronDown size={14} />
+            <span>{model.loggedIn ? model.mode : '连接模型'}</span>
           </button>
 
           <button
-            className="settings-trigger"
+            className="icon-button"
             onClick={() => openSettings('appearance')}
             aria-label="打开工作台设置"
+            title="外观与模型设置"
           >
-            <Settings size={16} />
-            <span>设置</span>
+            <Settings size={17} />
           </button>
 
           <button
             className={'icon-button ' + (drawerOpen && drawerTab === 'editor' ? 'active' : '')}
             aria-label="切换编辑器"
-            title="切换代码编辑器"
+            title={drawerOpen && drawerTab === 'editor' ? '收起右侧编辑器' : '打开右侧编辑器'}
             onClick={() => {
               if (drawerOpen && drawerTab === 'editor') setDrawerOpen(false);
               else {
@@ -878,77 +888,63 @@ export default function Ide() {
               }
             }}
           >
-            <PanelRight size={19} />
+            <PanelRight size={17} />
           </button>
         </div>
       </header>
 
       <div className="ide-body">
         <aside className="explorer" data-mode={sidebarTab}>
+          <div className="sidebar-brand-row">
+            <div className="ide-logo">
+              <span className="logo-symbol">
+                <MessageSquare size={14} />
+              </span>
+              <b>无界</b>
+            </div>
+            <div className="sidebar-brand-actions">
+              <button
+                type="button"
+                className="icon-mini"
+                onClick={() => void openProjectNative()}
+                disabled={pickingNative}
+                title="打开本地项目（系统文件夹窗口）"
+                aria-label="打开本地项目"
+              >
+                {pickingNative ? <Loader2 size={15} className="spin" /> : <FolderOpen size={15} />}
+              </button>
+              <button
+                type="button"
+                className="icon-mini"
+                onClick={() => setRootModal(true)}
+                disabled={pickingNative}
+                title="手动输入路径或内置目录浏览"
+                aria-label="手动输入或内置浏览目录"
+              >
+                <FolderSearch size={15} />
+              </button>
+            </div>
+          </div>
+
           <div className="sidebar-primary">
             <button className="new-chat" onClick={newSession} disabled={!project}>
-              <Plus size={16} /> 新对话
-            </button>
-            <button
-              onClick={() => void openProjectNative()}
-              className="open-project"
-              disabled={pickingNative}
-              title="弹出 Windows 原生选择文件夹窗口"
-            >
-              {pickingNative ? <Loader2 size={16} className="spin" /> : <FolderOpen size={16} />}
-              <span>{pickingNative ? '请在系统窗口选择文件夹...' : '打开本地项目'}</span>
-            </button>
-            <button
-              onClick={() => setRootModal(true)}
-              className="fallback-browse-btn"
-              disabled={pickingNative}
-              title="手动输入路径或使用内置目录浏览"
-            >
-              <FolderSearch size={13} />
-              <span>手动输入/内置浏览</span>
+              <Plus size={15} />
+              <span>新对话</span>
             </button>
           </div>
 
-          <div className="project-switcher-row">
-            <select
-              aria-label="切换项目"
-              className="project-select"
-              value={projectId}
-              onChange={(e) => selectProject(e.target.value)}
-            >
-              <option value="">选择本地项目</option>
-              {projects.map((p) => (
-                <option value={p.id} key={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
-            {project && (
-              <button
-                className="project-remove-btn"
-                title="从工作台移除当前项目（不删除硬盘文件）"
-                aria-label={`移除当前项目 ${project.name}`}
-                onClick={() => setProjectToDelete(project)}
-              >
-                <Trash2 size={14} />
-              </button>
-            )}
-          </div>
-
-          {project && (
-            <div className="root-caption" title={project.root}>
-              {project.root}
-            </div>
-          )}
-
-          <div className="explorer-tabs">
+          <div className="explorer-tabs" role="tablist" aria-label="侧栏视图">
             <button
+              role="tab"
+              aria-selected={sidebarTab === 'sessions'}
               className={sidebarTab === 'sessions' ? 'selected' : ''}
               onClick={() => setSidebarTab('sessions')}
             >
               对话
             </button>
             <button
+              role="tab"
+              aria-selected={sidebarTab === 'files'}
               className={sidebarTab === 'files' ? 'selected' : ''}
               onClick={() => setSidebarTab('files')}
             >
@@ -957,9 +953,28 @@ export default function Ide() {
           </div>
 
           <div className="sidebar-recent">
-            <h3>最近项目</h3>
+            <div className="sidebar-section-head">
+              <h3>项目</h3>
+              <button
+                type="button"
+                className="sidebar-head-action"
+                onClick={() => void openProjectNative()}
+                disabled={pickingNative}
+                title="打开本地项目文件夹"
+              >
+                <Plus size={13} />
+              </button>
+            </div>
             {projects.length === 0 ? (
-              <p className="recent-empty-hint">暂无项目，点击上方打开本地目录</p>
+              <button
+                type="button"
+                className="sidebar-open-empty"
+                onClick={() => void openProjectNative()}
+                disabled={pickingNative}
+              >
+                <FolderOpen size={14} />
+                <span>打开本地项目</span>
+              </button>
             ) : (
               <div className="recent-project-list">
                 {projects.map((p) => (
@@ -972,7 +987,7 @@ export default function Ide() {
                       title={p.root}
                       onClick={() => selectProject(p.id)}
                     >
-                      <FolderOpen size={15} />
+                      <FolderOpen size={14} />
                       <span>{p.name}</span>
                     </button>
                     <button
@@ -993,7 +1008,7 @@ export default function Ide() {
           </div>
 
           <div className="pane-heading files-heading">
-            项目文件
+            <span>{project ? project.name : '项目文件'}</span>
             <button
               title="刷新文件树"
               onClick={() =>
@@ -1007,6 +1022,11 @@ export default function Ide() {
               ↻
             </button>
           </div>
+          {project && sidebarTab === 'files' && (
+            <div className="root-caption" title={project.root}>
+              {project.root}
+            </div>
+          )}
           <div className="file-tree">
             {project ? (
               renderTree()
@@ -1020,38 +1040,38 @@ export default function Ide() {
           </div>
 
           <div className="sessions-section">
-            <div className="pane-heading">
-              Agent 会话
-              <button title="新会话" onClick={newSession} disabled={!project}>
-                ＋
+            <div className="sidebar-section-head">
+              <h3>对话</h3>
+              <button
+                type="button"
+                className="sidebar-head-action"
+                title="新建对话"
+                onClick={newSession}
+                disabled={!project}
+              >
+                <Plus size={13} />
               </button>
             </div>
-            <select
-              aria-label="新会话权限"
-              value={permission}
-              onChange={(e) => setPermission(e.target.value)}
-            >
-              <option value="workspace-write">新会话：允许写入</option>
-              <option value="read-only">新会话：只读</option>
-            </select>
             <div className="session-list">
               {sessions.map((s) => (
                 <button
                   key={s.id}
                   className={s.id === sessionId ? 'selected' : ''}
                   onClick={() => setSessionId(s.id)}
+                  title={s.title}
                 >
-                  <span>{s.status === 'running' ? '◌' : '◇'}</span>
-                  <div>
-                    {s.title}
-                    <small>
-                      {perm(s.actualPermission || s.permission)}
-                      {s.status === 'running' ? ' · 执行中' : ''}
-                    </small>
+                  <span className={`session-dot ${s.status === 'running' ? 'running' : ''}`} />
+                  <div className="session-item-meta">
+                    <span className="session-item-title">{s.title}</span>
+                    {(s.status === 'running' || (s.actualPermission || s.permission) === 'read-only') && (
+                      <small>
+                        {s.status === 'running' ? '进行中' : perm(s.actualPermission || s.permission)}
+                      </small>
+                    )}
                   </div>
                 </button>
               ))}
-              {!sessions.length && <p>创建会话，给 Agent 一个科研任务</p>}
+              {!sessions.length && <p className="session-empty-hint">发送消息即可开启科研对话</p>}
             </div>
           </div>
         </aside>
@@ -1061,28 +1081,12 @@ export default function Ide() {
             className="workspace-top"
             style={{
               gridTemplateColumns: drawerOpen
-                ? `minmax(0,1fr) 5px ${effectiveDrawerWidth}px`
+                ? `minmax(0,1fr) 4px ${effectiveDrawerWidth}px`
                 : 'minmax(0,1fr)',
-              height: terminalOpen ? `calc(100% - ${bottomHeight}px - 5px)` : '100%',
+              height: terminalOpen ? `calc(100% - ${bottomHeight}px - 4px)` : '100%',
             }}
           >
             <aside className="agent-pane">
-              <div className="agent-toolbar">
-                <span>{session?.title || '新科研对话'}</span>
-                {running && (
-                  <button
-                    className="danger"
-                    onClick={() =>
-                      work(async () => {
-                        await ide('/sessions/' + sessionId + '/cancel', {});
-                      })
-                    }
-                  >
-                    取消任务
-                  </button>
-                )}
-              </div>
-
               <div
                 className="agent-conversation"
                 ref={convRef}
@@ -1113,42 +1117,33 @@ export default function Ide() {
                   <div className="conversation-column">
                     <Conversation
                       events={session.events}
+                      sessionStatus={session.status}
                       onOpenFile={handleConversationOpenFile}
                     />
-                    {running && approvals.length === 0 && (
-                      <div className="conversation-running-bar" role="status">
-                        <Loader2 size={13} className="spin" />
-                        <span>
-                          {session?.status === 'canceling' ? '正在取消任务…' : '科研助手思考与执行中…'}
-                        </span>
-                      </div>
-                    )}
                   </div>
                 ) : (
                   <div className="agent-empty">
                     <div className="welcome-mark">
-                      <MessageSquare size={26} />
+                      <AssistantAvatar size={40} />
                     </div>
                     <h1>一起推进你的通信研究</h1>
                     <p>
-                      读取本地论文与仿真代码，一键深度体检、隔离编译预览、MATLAB 规范出图，
-                      <br />
-                      把分析过程与审慎修改留在同一工作台里。
+                      阅读本地论文与仿真代码，一站式深度体检、隔离编译预览与规范出图。
                     </p>
 
                     {project && (
                       <div className="quick-research-bar">
                         <button onClick={() => openResearchDrawer('audit')}>
-                          <FileSearch size={15} /> 论文一键深度体检
+                          <FileSearch size={14} /> 论文深度体检
                         </button>
                         <button onClick={() => openResearchDrawer('compile')}>
-                          <FileText size={15} /> LaTeX 隔离编译预览
+                          <FileText size={14} /> LaTeX 隔离编译
                         </button>
                         <button onClick={() => openResearchDrawer('figures')}>
-                          <ImageIcon size={15} /> MATLAB 出图规范化
+                          <ImageIcon size={14} /> MATLAB 出图
                         </button>
                         <button onClick={() => openResearchDrawer('polish')}>
-                          <Sparkles size={15} /> 受保护替换与润色
+                          <Sparkles size={14} /> 润色与替换
                         </button>
                       </div>
                     )}
@@ -1161,7 +1156,7 @@ export default function Ide() {
                           )
                         }
                       >
-                        <TerminalSquare size={15} /> 梳理仿真项目
+                        <TerminalSquare size={14} /> 梳理仿真项目
                       </button>
                       <button
                         onClick={() =>
@@ -1170,10 +1165,10 @@ export default function Ide() {
                           )
                         }
                       >
-                        <FolderOpen size={15} /> 核对论文与代码
+                        <FolderOpen size={14} /> 核对论文与代码
                       </button>
                       <a href="/?research=1" target="_blank" rel="noreferrer">
-                        <BookOpen size={15} /> 查阅知识库
+                        <BookOpen size={14} /> 查阅知识库
                       </a>
                     </div>
 
@@ -1185,9 +1180,9 @@ export default function Ide() {
                           disabled={pickingNative}
                         >
                           {pickingNative ? (
-                            <Loader2 size={16} className="spin" />
+                            <Loader2 size={15} className="spin" />
                           ) : (
-                            <FolderOpen size={16} />
+                            <FolderOpen size={15} />
                           )}
                           <span>
                             {pickingNative ? '请在系统窗口选择文件夹...' : '打开本地项目'}
@@ -1208,7 +1203,7 @@ export default function Ide() {
                       <div className="welcome-recent">
                         <div className="welcome-recent-head">
                           <h3>最近项目</h3>
-                          <small>点击卡片进入工作台，移除仅清理列表不删硬盘文件</small>
+                          <small>点击进入，移除仅清理列表不删硬盘文件</small>
                         </div>
                         <div className="welcome-recent-grid">
                           {projects.map((p) => (
@@ -1219,7 +1214,7 @@ export default function Ide() {
                                 title={p.root}
                               >
                                 <div className="welcome-card-title">
-                                  <FolderOpen size={16} />
+                                  <FolderOpen size={15} />
                                   <strong>{p.name}</strong>
                                 </div>
                                 <span className="welcome-card-path">{p.root}</span>
@@ -1231,7 +1226,6 @@ export default function Ide() {
                                 onClick={() => setProjectToDelete(p)}
                               >
                                 <Trash2 size={13} />
-                                <span>移除</span>
                               </button>
                             </div>
                           ))}
@@ -1241,81 +1235,86 @@ export default function Ide() {
                   </div>
                 )}
 
-                {approvals.map((a) => (
-                  <div className="approval-card" key={a.approvalId} data-kind={a.kind}>
-                    <div className="approval-card-head">
-                      <ShieldAlert size={17} />
-                      <b>
-                        {a.kind === 'command'
-                          ? '命令执行审批'
-                          : a.details.isNewFile
-                            ? '新建文件审批'
-                            : '文件写入审批'}
-                      </b>
-                      {a.kind === 'file' &&
-                        (a.details.addedLines !== undefined || a.details.removedLines !== undefined) && (
-                          <span className="diff-stat-pill">
-                            <em className="stat-add">+{a.details.addedLines ?? 0}</em>
-                            <em className="stat-del">-{a.details.removedLines ?? 0}</em>
-                          </span>
+                {approvals.length > 0 && (
+                  <div className="conversation-column approval-stack">
+                    {approvals.map((a) => (
+                      <div className="approval-card" key={a.approvalId} data-kind={a.kind}>
+                        <div className="approval-card-head">
+                          <ShieldAlert size={16} />
+                          <b>
+                            {a.kind === 'command'
+                              ? '命令执行审批'
+                              : a.details.isNewFile
+                                ? '新建文件审批'
+                                : '文件写入审批'}
+                          </b>
+                          {a.kind === 'file' &&
+                            (a.details.addedLines !== undefined ||
+                              a.details.removedLines !== undefined) && (
+                              <span className="diff-stat-pill">
+                                <em className="stat-add">+{a.details.addedLines ?? 0}</em>
+                                <em className="stat-del">-{a.details.removedLines ?? 0}</em>
+                              </span>
+                            )}
+                        </div>
+                        {a.details.reason && <p>{a.details.reason}</p>}
+                        {a.details.command && (
+                          <div className="approval-cmd-box">
+                            <span className="approval-cmd-prefix">PS &gt;</span>
+                            <pre>{a.details.command}</pre>
+                          </div>
                         )}
-                    </div>
-                    {a.details.reason && <p>{a.details.reason}</p>}
-                    {a.details.command && (
-                      <div className="approval-cmd-box">
-                        <span className="approval-cmd-prefix">PS &gt;</span>
-                        <pre>{a.details.command}</pre>
+                        {a.details.cwd && <small>工作目录：{a.details.cwd}</small>}
+                        {a.details.grantRoot && <small>写入范围：{a.details.grantRoot}</small>}
+                        {a.details.changes?.map((c: any, i: number) => (
+                          <details className="approval-diff-details" key={i} open>
+                            <summary>
+                              <FileCode2 size={14} />
+                              <span>{c.path}</span>
+                              {c.isNewFile && <em className="badge-new">新建</em>}
+                            </summary>
+                            <UnifiedDiffView diff={c.diff || ''} />
+                          </details>
+                        ))}
+                        <div className="approval-actions">
+                          <button
+                            className="primary"
+                            onClick={() =>
+                              work(async () => {
+                                await ide('/approvals/' + a.approvalId, {decision: 'accept'});
+                              })
+                            }
+                            disabled={busy}
+                          >
+                            <CheckCircle2 size={14} />
+                            {a.kind === 'command' ? '批准并执行' : '批准并写入'}
+                          </button>
+                          <button
+                            onClick={() =>
+                              work(async () => {
+                                await ide('/approvals/' + a.approvalId, {decision: 'decline'});
+                              })
+                            }
+                            disabled={busy}
+                          >
+                            <XCircle size={14} /> 拒绝
+                          </button>
+                          <button
+                            className="danger"
+                            onClick={() =>
+                              work(async () => {
+                                await ide('/approvals/' + a.approvalId, {decision: 'cancel'});
+                              })
+                            }
+                            disabled={busy}
+                          >
+                            取消任务
+                          </button>
+                        </div>
                       </div>
-                    )}
-                    {a.details.cwd && <small>工作目录：{a.details.cwd}</small>}
-                    {a.details.grantRoot && <small>写入范围：{a.details.grantRoot}</small>}
-                    {a.details.changes?.map((c: any, i: number) => (
-                      <details className="approval-diff-details" key={i} open>
-                        <summary>
-                          <FileCode2 size={14} />
-                          <span>{c.path}</span>
-                          {c.isNewFile && <em className="badge-new">新建</em>}
-                        </summary>
-                        <UnifiedDiffView diff={c.diff || ''} />
-                      </details>
                     ))}
-                    <div className="approval-actions">
-                      <button
-                        className="primary"
-                        onClick={() =>
-                          work(async () => {
-                            await ide('/approvals/' + a.approvalId, {decision: 'accept'});
-                          })
-                        }
-                        disabled={busy}
-                      >
-                        <CheckCircle2 size={15} />
-                        {a.kind === 'command' ? '批准并执行' : '批准并写入'}
-                      </button>
-                      <button
-                        onClick={() =>
-                          work(async () => {
-                            await ide('/approvals/' + a.approvalId, {decision: 'decline'});
-                          })
-                        }
-                        disabled={busy}
-                      >
-                        <XCircle size={15} /> 拒绝
-                      </button>
-                      <button
-                        className="danger"
-                        onClick={() =>
-                          work(async () => {
-                            await ide('/approvals/' + a.approvalId, {decision: 'cancel'});
-                          })
-                        }
-                        disabled={busy}
-                      >
-                        取消任务
-                      </button>
-                    </div>
                   </div>
-                ))}
+                )}
                 <div ref={chatEnd} />
               </div>
 
@@ -1325,7 +1324,7 @@ export default function Ide() {
                     aria-label="Agent 任务"
                     value={task}
                     onChange={(e) => setTask(e.target.value)}
-                    placeholder="描述你的科研任务，例如：查看项目目录结构、阅读论文或修改仿真参数…（Enter 发送，Shift + Enter 换行）"
+                    placeholder="输入科研问题或指令…（Enter 发送，Shift + Enter 换行）"
                     onCompositionStart={() => {
                       composingRef.current = true;
                     }}
@@ -1359,89 +1358,102 @@ export default function Ide() {
                     }}
                   />
                   <div className="composer-controls">
-                    <button
-                      aria-label="浏览项目文件"
-                      onClick={() => {
-                        setSidebarOpen(true);
-                        setSidebarTab('files');
-                      }}
-                    >
-                      <FolderOpen size={17} />
-                      <span>文件</span>
-                    </button>
-                    <button
-                      aria-label="切换命令终端"
-                      className={terminalOpen ? 'is-active' : ''}
-                      onClick={() => setTerminalOpen(!terminalOpen)}
-                    >
-                      <TerminalSquare size={17} />
-                      <span>终端</span>
-                    </button>
-                    <button
-                      aria-label="打开科研工具箱"
-                      className={drawerOpen && drawerTab !== 'editor' ? 'is-active' : ''}
-                      onClick={() => openResearchDrawer('audit')}
-                    >
-                      <Wrench size={16} />
-                      <span>科研工具</span>
-                    </button>
-
-                    <div
-                      className="permission-toggle"
-                      role="group"
-                      aria-label="当前会话本地文件权限"
-                      title={
-                        running
-                          ? '任务执行中，完成后可切换权限'
-                          : '切换只读或允许写入权限（写入与命令均需经你审批）'
-                      }
-                    >
+                    <div className="composer-left-controls">
                       <button
                         type="button"
-                        className={effectivePermission === 'read-only' ? 'active readonly' : ''}
-                        disabled={!!running || busy}
-                        aria-pressed={effectivePermission === 'read-only'}
-                        onClick={() => switchPermission('read-only')}
+                        className="composer-pill composer-model"
+                        onClick={() => openSettings('model')}
+                        title={model.message}
                       >
-                        <Lock size={13} />
-                        <span>只读</span>
+                        <span className={`status-dot ${model.loggedIn ? 'ok' : 'warn'}`} />
+                        <span>{model.loggedIn ? model.mode : '连接模型'}</span>
+                        <ChevronDown size={12} />
+                      </button>
+
+                      <div
+                        className="permission-toggle"
+                        role="group"
+                        aria-label="当前会话本地文件权限"
+                        title={
+                          running
+                            ? '任务执行中，完成后可切换权限'
+                            : '切换只读或允许写入权限（写入与命令均需经你审批）'
+                        }
+                      >
+                        <button
+                          type="button"
+                          className={effectivePermission === 'read-only' ? 'active readonly' : ''}
+                          disabled={!!running || busy}
+                          aria-pressed={effectivePermission === 'read-only'}
+                          onClick={() => switchPermission('read-only')}
+                        >
+                          <Lock size={12} />
+                          <span>只读</span>
+                        </button>
+                        <button
+                          type="button"
+                          className={effectivePermission === 'workspace-write' ? 'active writable' : ''}
+                          disabled={!!running || busy}
+                          aria-pressed={effectivePermission === 'workspace-write'}
+                          onClick={() => switchPermission('workspace-write')}
+                        >
+                          <Pencil size={12} />
+                          <span>允许写入</span>
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        className="composer-icon-btn"
+                        aria-label="浏览项目文件"
+                        title="浏览项目文件"
+                        onClick={() => {
+                          setSidebarOpen(true);
+                          setSidebarTab('files');
+                        }}
+                      >
+                        <FolderOpen size={15} />
                       </button>
                       <button
                         type="button"
-                        className={effectivePermission === 'workspace-write' ? 'active writable' : ''}
-                        disabled={!!running || busy}
-                        aria-pressed={effectivePermission === 'workspace-write'}
-                        onClick={() => switchPermission('workspace-write')}
+                        className={'composer-icon-btn ' + (terminalOpen ? 'is-active' : '')}
+                        aria-label="切换命令终端"
+                        title="切换命令终端"
+                        onClick={() => setTerminalOpen(!terminalOpen)}
                       >
-                        <Pencil size={13} />
-                        <span>允许写入</span>
+                        <TerminalSquare size={15} />
                       </button>
                     </div>
 
-                    <button className="composer-model" onClick={() => openSettings('model')}>
-                      <span className={`status-dot ${model.loggedIn ? 'ok' : 'warn'}`} />
-                      <span>{model.loggedIn ? model.mode : '连接模型'}</span>
-                      <ChevronDown size={13} />
-                    </button>
-                    <button
-                      className="send-button"
-                      aria-label="发送任务"
-                      title="Enter 发送，Shift + Enter 换行"
-                      disabled={!project || !model.loggedIn || !task.trim() || busy || !!running}
-                      onClick={() => void sendTask()}
-                    >
-                      <ArrowUp size={19} />
-                    </button>
+                    <div className="composer-right-controls">
+                      {running ? (
+                        <button
+                          type="button"
+                          className="send-button stop-button"
+                          aria-label="停止生成"
+                          title="停止当前任务"
+                          onClick={() =>
+                            work(async () => {
+                              await ide('/sessions/' + sessionId + '/cancel', {});
+                            })
+                          }
+                        >
+                          <Square size={13} fill="currentColor" />
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="send-button"
+                          aria-label="发送任务"
+                          title="Enter 发送，Shift + Enter 换行"
+                          disabled={!project || !model.loggedIn || !task.trim() || busy}
+                          onClick={() => void sendTask()}
+                        >
+                          <ArrowUp size={17} />
+                        </button>
+                      )}
+                    </div>
                   </div>
-                </div>
-                <div className="composer-caption">
-                  <span>{project ? project.name : '尚未打开本地项目'}</span>
-                  <span className="composer-shortcut-hint">Enter 发送，Shift + Enter 换行</span>
-                  <span className={`perm-hint ${effectivePermission}`}>
-                    {effectivePermission === 'read-only'
-                      ? '只读模式：可浏览和阅读本地文件；切换到“允许写入”后可经你审批修改本地文件'
-                      : '允许写入：可经你审批修改本地文件与执行终端命令'}
-                  </span>
                 </div>
               </div>
             </aside>
@@ -1797,15 +1809,6 @@ export default function Ide() {
         </section>
       </div>
 
-      <footer className="ide-status">
-        <span>⌁ {connection}</span>
-        <span>{project?.root || '本地 Agent IDE'}</span>
-        <span>
-          {model.loggedIn ? model.mode : model.version || '官方 Codex'} ·{' '}
-          <b>{busy ? '处理中' : '就绪'}</b>
-        </span>
-      </footer>
-
       {notice && (
         <div className="ide-notice" role="status">
           <span>{notice}</span>
@@ -2015,14 +2018,24 @@ function toolStatusLabel(status?: string) {
   }
 }
 
-type TimelineRow =
-  | {kind: 'chat'; id: string; role: 'user' | 'agent' | 'error' | 'status' | 'notice'; text: string}
-  | {kind: 'tool'; id: string; item: any};
-
-type ToolStepEntry = {id: string; item: any};
-type GroupedTimelineRow =
-  | {kind: 'chat'; id: string; role: 'user' | 'agent' | 'error' | 'status' | 'notice'; text: string}
-  | {kind: 'tool-group'; id: string; steps: ToolStepEntry[]};
+function AssistantAvatar({size = 24}: {size?: number}) {
+  return (
+    <span className="assistant-avatar" style={{width: size, height: size}} aria-hidden="true">
+      <svg viewBox="0 0 24 24" width={size} height={size} fill="none">
+        <circle cx="12" cy="12" r="11" className="avatar-bg" />
+        <path
+          d="M7.5 14.5C8.6 11.4 10.2 9.5 12 9.5C13.8 9.5 15.4 11.4 16.5 14.5"
+          className="avatar-stroke"
+          strokeWidth="1.65"
+          strokeLinecap="round"
+        />
+        <circle cx="12" cy="7.5" r="1.5" className="avatar-dot" />
+        <circle cx="7.5" cy="15.2" r="1.35" className="avatar-dot-soft" />
+        <circle cx="16.5" cy="15.2" r="1.35" className="avatar-dot-soft" />
+      </svg>
+    </span>
+  );
+}
 
 function resolveToolInfo(item: any) {
   const isToolCall = item.type === 'toolCall';
@@ -2044,16 +2057,14 @@ function resolveToolInfo(item: any) {
 function ToolStepRow({
   step,
   onOpenFile,
-  insideGroup,
 }: {
   step: ToolStepEntry;
   onOpenFile?: (path: string, line?: number) => void;
-  insideGroup: boolean;
 }) {
   const {item} = step;
   const {toolName, label, Icon, status, primaryText, diffText, previewText} = resolveToolInfo(item);
   const hasDetail = Boolean(diffText || previewText);
-  const [expanded, setExpanded] = useState(() => Boolean(diffText && status === 'completed'));
+  const [expanded, setExpanded] = useState(false);
 
   const canOpenFile =
     onOpenFile &&
@@ -2062,9 +2073,7 @@ function ToolStepRow({
     status !== 'error';
 
   return (
-    <div
-      className={`tool-step-row status-${status}${insideGroup ? ' in-group' : ' standalone'}${expanded ? ' is-open' : ''}`}
-    >
+    <div className={`tool-step-row status-${status}${expanded ? ' is-open' : ''}`}>
       <div
         className={`tool-step-bar${hasDetail ? ' is-expandable' : ''}`}
         role={hasDetail ? 'button' : undefined}
@@ -2082,13 +2091,13 @@ function ToolStepRow({
       >
         <span className="tool-step-chevron" aria-hidden="true">
           {hasDetail ? (
-            expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />
+            expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />
           ) : (
             <span className="tool-step-dot" />
           )}
         </span>
         <span className="tool-step-icon">
-          {status === 'inProgress' ? <Loader2 size={13} className="spin" /> : <Icon size={13} />}
+          {status === 'inProgress' ? <Loader2 size={12} className="spin" /> : <Icon size={12} />}
         </span>
         <span className="tool-step-label">{label}</span>
         {primaryText && (
@@ -2131,207 +2140,167 @@ function ToolStepRow({
   );
 }
 
-const ToolTraceGroup = React.memo(function ToolTraceGroup({
-  steps,
+const AssistantTurnRow = React.memo(function AssistantTurnRow({
+  turn,
   onOpenFile,
 }: {
-  steps: ToolStepEntry[];
+  turn: AssistantTurn;
   onOpenFile?: (path: string, line?: number) => void;
 }) {
-  if (steps.length === 1) {
-    return <ToolStepRow step={steps[0]} onOpenFile={onOpenFile} insideGroup={false} />;
-  }
+  const [traceOpen, setTraceOpen] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const copyTimerRef = useRef<number | null>(null);
 
-  const infos = steps.map((s) => resolveToolInfo(s.item));
-  const hasInProgress = infos.some((x) => x.status === 'inProgress');
-  const hasIssue = infos.some((x) =>
-    ['error', 'blocked', 'declined', 'canceled'].includes(x.status),
+  useEffect(() => {
+    if (!turn.isRunning) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [turn.isRunning]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  const summaryText = formatTurnHeaderSummary(turn, nowMs);
+  const fullReplyText = useMemo(
+    () =>
+      turn.messages
+        .map((m) => m.text)
+        .filter((t) => t.trim().length > 0)
+        .join('\n\n'),
+    [turn.messages],
   );
-  const hasDiff = infos.some((x) => Boolean(x.diffText));
-  const defaultOpen = hasInProgress || hasIssue || hasDiff;
-  const [userOpen, setUserOpen] = useState<boolean | null>(null);
-  const open = userOpen ?? defaultOpen;
+  const clockText = formatTurnClock(
+    turn.completedAt || turn.messages.at(-1)?.at || turn.lastEventAt,
+  );
 
-  const counts = new Map<string, number>();
-  for (const info of infos) {
-    counts.set(info.label, (counts.get(info.label) || 0) + 1);
-  }
-  const breakdown = [...counts.entries()]
-    .map(([name, count]) => (count > 1 ? `${name} ×${count}` : name))
-    .join(' · ');
-
-  const groupStatus = hasInProgress
-    ? 'inProgress'
-    : infos.some((x) => x.status === 'error')
-      ? 'error'
-      : hasIssue
-        ? 'blocked'
-        : 'completed';
+  const handleCopy = async () => {
+    if (!fullReplyText) return;
+    const ok = await copyTextToClipboard(fullReplyText);
+    if (!ok) return;
+    setCopied(true);
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => setCopied(false), 1800);
+  };
 
   return (
-    <div className={`tool-trace-group status-${groupStatus}${open ? ' is-open' : ''}`}>
-      <button
-        type="button"
-        className="tool-trace-header"
-        aria-expanded={open}
-        onClick={() => setUserOpen(!open)}
-      >
-        <span className="tool-step-chevron" aria-hidden="true">
-          {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-        </span>
-        <span className="tool-step-icon">
-          {hasInProgress ? <Loader2 size={13} className="spin" /> : <Wrench size={13} />}
-        </span>
-        <span className="tool-trace-title">
-          {hasInProgress
-            ? `正在执行工具调用（${steps.length} 步）…`
-            : `已执行 ${steps.length} 步工具调用`}
-        </span>
-        <span className="tool-trace-breakdown" title={breakdown}>
-          {breakdown}
-        </span>
-        <span className={`tool-step-status status-${groupStatus}`}>
-          {hasInProgress ? '执行中…' : hasIssue ? '有提醒' : '已完成'}
-        </span>
-      </button>
-      {open && (
-        <div className="tool-trace-list">
-          {steps.map((step) => (
-            <ToolStepRow key={step.id} step={step} onOpenFile={onOpenFile} insideGroup />
+    <article className="chat-turn assistant-turn">
+      <div className="assistant-header">
+        <AssistantAvatar size={24} />
+        <span className="assistant-name">科研助手</span>
+        <button
+          type="button"
+          className={
+            'turn-trace-trigger' +
+            (turn.isRunning ? ' is-running' : '') +
+            (traceOpen ? ' is-open' : '')
+          }
+          aria-expanded={traceOpen}
+          onClick={() => setTraceOpen((v) => !v)}
+          title={traceOpen ? '收起执行过程' : '展开查看执行过程与工具调用'}
+        >
+          {turn.isRunning && <span className="turn-pulse-dot" aria-hidden="true" />}
+          <span className="turn-trace-text">{summaryText}</span>
+          <ChevronRight size={14} className="turn-trace-chevron" />
+        </button>
+      </div>
+
+      {traceOpen && (
+        <div className="turn-trace-drawer">
+          {turn.toolSteps.length > 0 ? (
+            <div className="turn-trace-list">
+              {turn.toolSteps.map((step) => (
+                <ToolStepRow key={step.id} step={step} onOpenFile={onOpenFile} />
+              ))}
+            </div>
+          ) : (
+            <div className="turn-trace-empty">
+              <span>
+                {turn.isRunning
+                  ? '正在分析当前问题，尚未调用本地工具。'
+                  : '本轮直接回答，未调用本地工具。'}
+              </span>
+              {turn.durationSec !== undefined && (
+                <span>耗时 {turn.durationSec} 秒</span>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {turn.notices.map((n) => (
+        <div className="assistant-notice" key={n.id}>
+          <AlertTriangle size={14} />
+          <span>{n.text}</span>
+        </div>
+      ))}
+
+      {turn.errors.map((err) => (
+        <div className="assistant-error" key={err.id}>
+          {err.text}
+        </div>
+      ))}
+
+      {turn.messages.length > 0 && (
+        <div className="assistant-body">
+          {turn.messages.map((m) => (
+            <MarkdownMessage key={m.id} text={m.text} />
           ))}
         </div>
       )}
-    </div>
-  );
-});
 
-const ChatMessageRow = React.memo(function ChatMessageRow({
-  role,
-  text,
-}: {
-  role: 'user' | 'agent' | 'error' | 'status' | 'notice';
-  text: string;
-}) {
-  if (role === 'notice') {
-    return (
-      <div className="chat-message notice">
-        <AlertTriangle size={15} />
-        <span>{text}</span>
-      </div>
-    );
-  }
-
-  if (role === 'status') {
-    return (
-      <div className="chat-status-inline">
-        <span>{text}</span>
-      </div>
-    );
-  }
-
-  return (
-    <div className={'chat-message ' + role}>
-      <div className="chat-role">
-        {role === 'user' ? '你' : role === 'agent' ? '科研助手' : '执行提示'}
-      </div>
-      {role === 'agent' ? (
-        <MarkdownMessage text={text} />
-      ) : (
-        <pre className="chat-plain">{text}</pre>
+      {!turn.isRunning && (fullReplyText || clockText) && (
+        <div className="assistant-footer">
+          {fullReplyText && (
+            <button
+              type="button"
+              className={'turn-footer-btn' + (copied ? ' copied' : '')}
+              onClick={() => void handleCopy()}
+              aria-label="复制回复"
+              title={copied ? '已复制到剪贴板' : '复制回复'}
+            >
+              {copied ? <Check size={13} /> : <Copy size={13} />}
+              {copied && <span>已复制</span>}
+            </button>
+          )}
+          {clockText && <time className="turn-footer-time">{clockText}</time>}
+        </div>
       )}
-    </div>
+    </article>
   );
 });
 
 const Conversation = React.memo(function Conversation({
   events,
+  sessionStatus,
   onOpenFile,
 }: {
   events: Event[];
+  sessionStatus?: string;
   onOpenFile?: (path: string, line?: number) => void;
 }) {
-  const grouped = useMemo(() => {
-    const rows: TimelineRow[] = [];
-    const chatById = new Map<string, Extract<TimelineRow, {kind: 'chat'}>>();
-    const toolById = new Map<string, Extract<TimelineRow, {kind: 'tool'}>>();
-
-    for (const e of events) {
-      if (e.type === 'user-message') {
-        rows.push({kind: 'chat', id: `u-${e.id}`, role: 'user', text: e.text});
-      } else if (e.type === 'agent-delta') {
-        let r = chatById.get(e.itemId);
-        if (!r) {
-          r = {kind: 'chat', id: e.itemId, role: 'agent', text: ''};
-          chatById.set(e.itemId, r);
-          rows.push(r);
-        }
-        r.text += e.text;
-      } else if (e.type === 'agent-item' && e.item?.type === 'agentMessage' && e.phase === 'completed') {
-        const r = chatById.get(e.item.id);
-        if (r) {
-          r.text = e.item.text;
-        } else {
-          const next: Extract<TimelineRow, {kind: 'chat'}> = {
-            kind: 'chat',
-            id: e.item.id,
-            role: 'agent',
-            text: e.item.text,
-          };
-          chatById.set(e.item.id, next);
-          rows.push(next);
-        }
-      } else if (
-        e.type === 'agent-item' &&
-        (e.item?.type === 'toolCall' ||
-          e.item?.type === 'commandExecution' ||
-          e.item?.type === 'fileChange')
-      ) {
-        const itemId = e.item.id || String(e.id);
-        const existing = toolById.get(itemId);
-        if (existing) {
-          existing.item = {...existing.item, ...e.item};
-        } else {
-          const next: Extract<TimelineRow, {kind: 'tool'}> = {kind: 'tool', id: itemId, item: e.item};
-          toolById.set(itemId, next);
-          rows.push(next);
-        }
-      } else if (e.type === 'agent-status' && e.message) {
-        rows.push({kind: 'chat', id: `n-${e.id}`, role: 'notice', text: e.message});
-      } else if (e.type === 'agent-error' || e.type === 'unsupported-request') {
-        rows.push({kind: 'chat', id: `e-${e.id}`, role: 'error', text: e.message});
-      } else if (e.type === 'turn-completed' && e.status && e.status !== 'completed') {
-        rows.push({
-          kind: 'chat',
-          id: `s-${e.id}`,
-          role: 'status',
-          text: e.status === 'interrupted' ? '任务已取消' : '任务结束：' + e.status,
-        });
-      }
-    }
-
-    const result: GroupedTimelineRow[] = [];
-    for (const r of rows) {
-      if (r.kind === 'tool') {
-        const prev = result[result.length - 1];
-        if (prev && prev.kind === 'tool-group') {
-          prev.steps.push({id: r.id, item: r.item});
-        } else {
-          result.push({kind: 'tool-group', id: `tg-${r.id}`, steps: [{id: r.id, item: r.item}]});
-        }
-      } else {
-        result.push(r);
-      }
-    }
-    return result;
-  }, [events]);
+  const turns = useMemo(
+    () => buildConversationTurns(events, sessionStatus),
+    [events, sessionStatus],
+  );
 
   return (
     <>
-      {grouped.map((r) => {
-        if (r.kind === 'tool-group') {
-          return <ToolTraceGroup key={r.id} steps={r.steps} onOpenFile={onOpenFile} />;
+      {turns.map((turn) => {
+        if (turn.kind === 'user') {
+          return (
+            <div className="chat-turn user-turn" key={turn.id}>
+              <div className="user-bubble">
+                <pre className="chat-plain">{turn.text}</pre>
+              </div>
+            </div>
+          );
         }
-        return <ChatMessageRow key={r.id} role={r.role} text={r.text} />;
+        return <AssistantTurnRow key={turn.id} turn={turn} onOpenFile={onOpenFile} />;
       })}
     </>
   );

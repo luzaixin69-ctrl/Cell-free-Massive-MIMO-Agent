@@ -25,26 +25,26 @@ export const THEME_OPTIONS: {
   {
     id: 'light',
     name: '明亮浅色',
-    desc: '纯净白纸底色，清爽高对比',
-    preview: {bg: '#ffffff', sidebar: '#f6f8fa', border: '#e2e8f0', text: '#1e293b', muted: '#64748b'},
+    desc: '纯净浅白画布与极浅灰侧栏，轻盈通透',
+    preview: {bg: '#ffffff', sidebar: '#f7f8fa', border: '#eaedf1', text: '#181a1f', muted: '#8a92a2'},
   },
   {
     id: 'paper',
     name: '暖纸护眼',
-    desc: '柔和米黄纸感，适合长时间阅读论文',
-    preview: {bg: '#fbf8f1', sidebar: '#f2ece0', border: '#e3dac8', text: '#2b241d', muted: '#6d6255'},
+    desc: '柔和米白纸感，适合长时间阅读论文',
+    preview: {bg: '#fcfaf4', sidebar: '#f4efe4', border: '#e7dfd0', text: '#26201a', muted: '#8b7e6e'},
   },
   {
     id: 'slate',
     name: '柔和浅灰',
-    desc: '低眩光冷灰工作台，减少屏幕刺眼感',
-    preview: {bg: '#f2f4f8', sidebar: '#e7ecf2', border: '#d4dce6', text: '#1f2937', muted: '#526072'},
+    desc: '低眩光冷灰工作台，克制护眼',
+    preview: {bg: '#f5f6f9', sidebar: '#eceff4', border: '#dce1ea', text: '#1b222c', muted: '#7a8699'},
   },
   {
     id: 'dark',
     name: '深色夜间',
-    desc: '深岩暗色界面，夜间写作护眼清晰',
-    preview: {bg: '#131720', sidebar: '#0d1118', border: '#273142', text: '#e6ecf5', muted: '#94a3b8'},
+    desc: '深岩暗色无框界面，夜间写作沉浸清晰',
+    preview: {bg: '#12151c', sidebar: '#0e1117', border: '#232938', text: '#e8edf5', muted: '#7b869c'},
   },
 ];
 

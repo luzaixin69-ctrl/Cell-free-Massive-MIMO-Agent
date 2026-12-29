@@ -55,13 +55,13 @@ monaco.editor.defineTheme('orca-light', {
   ],
   colors: {
     'editor.background': '#ffffff',
-    'editor.foreground': '#1e293b',
-    'editor.lineHighlightBackground': '#f1f5f9',
-    'editorLineNumber.foreground': '#64748b',
+    'editor.foreground': '#181a1f',
+    'editor.lineHighlightBackground': '#f5f6f8',
+    'editorLineNumber.foreground': '#8a92a2',
     'editorLineNumber.activeForeground': '#0f6b60',
-    'editor.selectionBackground': '#cce7e3',
+    'editor.selectionBackground': '#d4ece8',
     'editorCursor.foreground': '#0f6b60',
-    'editorIndentGuide.background1': '#e2e8f0',
+    'editorIndentGuide.background1': '#eceef2',
   },
 });
 
@@ -76,14 +76,14 @@ monaco.editor.defineTheme('orca-paper', {
     {token: 'string', foreground: '3c6e3b'},
   ],
   colors: {
-    'editor.background': '#fbf8f1',
-    'editor.foreground': '#2b241d',
-    'editor.lineHighlightBackground': '#f2ece0',
-    'editorLineNumber.foreground': '#857766',
+    'editor.background': '#fcfaf4',
+    'editor.foreground': '#26201a',
+    'editor.lineHighlightBackground': '#f4efe4',
+    'editorLineNumber.foreground': '#8b7e6e',
     'editorLineNumber.activeForeground': '#1d6357',
     'editor.selectionBackground': '#d9e6dc',
     'editorCursor.foreground': '#1d6357',
-    'editorIndentGuide.background1': '#e6decb',
+    'editorIndentGuide.background1': '#e7dfd0',
   },
 });
 
@@ -98,14 +98,14 @@ monaco.editor.defineTheme('orca-slate', {
     {token: 'string', foreground: '27673b'},
   ],
   colors: {
-    'editor.background': '#f4f6fa',
-    'editor.foreground': '#1f2937',
-    'editor.lineHighlightBackground': '#e8edf4',
-    'editorLineNumber.foreground': '#64748b',
+    'editor.background': '#f5f6f9',
+    'editor.foreground': '#1b222c',
+    'editor.lineHighlightBackground': '#eceff4',
+    'editorLineNumber.foreground': '#7a8699',
     'editorLineNumber.activeForeground': '#0f645c',
     'editor.selectionBackground': '#c7dfe3',
     'editorCursor.foreground': '#0f645c',
-    'editorIndentGuide.background1': '#d8e0ea',
+    'editorIndentGuide.background1': '#dce1ea',
   },
 });
 
@@ -120,14 +120,14 @@ monaco.editor.defineTheme('orca-dark', {
     {token: 'string', foreground: '85e89d'},
   ],
   colors: {
-    'editor.background': '#131720',
-    'editor.foreground': '#e6ecf5',
-    'editor.lineHighlightBackground': '#1c2432',
-    'editorLineNumber.foreground': '#6b7b94',
+    'editor.background': '#12151c',
+    'editor.foreground': '#e8edf5',
+    'editor.lineHighlightBackground': '#1a1f2b',
+    'editorLineNumber.foreground': '#687389',
     'editorLineNumber.activeForeground': '#56d4c4',
     'editor.selectionBackground': '#264f63',
     'editorCursor.foreground': '#56d4c4',
-    'editorIndentGuide.background1': '#253042',
+    'editorIndentGuide.background1': '#232938',
   },
 });
 
