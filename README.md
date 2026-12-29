@@ -1,6 +1,6 @@
 # Cell-free Massive MIMO Agent IDE
 
-中文个人本地 Agent IDE：左侧真实项目与文件树，中间 Monaco 多标签代码编辑及差异，右侧官方 Codex 对话与审批，下方 PowerShell 命令终端和执行事件。科研知识库与论文润色是辅助工具，入口在右上角。
+中文个人本地 Agent IDE：左侧真实项目与文件树，主要面积用于官方 Codex Agent 对话与审批，右侧为 Monaco 多标签编辑与差异辅助区，下方为 PowerShell 命令终端和执行事件。复用成熟 Codex coding agent，不自行模拟工具执行；科研知识库与论文润色是辅助工具。
 
 界面采用白色与浅灰背景、蓝色操作重点。首页明确说明“通信科研 Agent”，突出读取本地论文/代码、执行科研任务和管理知识库，显示最近项目与复现实验示例。常规正文 16px，菜单/文件树至少 14px，Monaco 与命令终端 15px。
 
@@ -24,7 +24,17 @@ powershell -ExecutionPolicy Bypass -File .\start.ps1
 
 访问 http://127.0.0.1:4318 。`start.ps1` 使用隐藏窗口后台启动；`stop.ps1` 停止本项目进程。前台可执行 `npm.cmd start`。开发前端为 `npm.cmd run dev`，后端需另开终端运行 `npm.cmd start`。只绑定 localhost，不用于公网或多用户共享账户。
 
+可以双击 `start.cmd`：它以隐藏 PowerShell 窗口启动，成功通过健康检查后打开本地浏览器。Node 会从本项目/上一级的便携安装或 PATH 自动发现，也可以设置 `RESEARCH_NODE` 为 node.exe 绝对路径。缺少 Node、依赖或 build、端口被其他服务占用、子进程提前退出和 20 秒内未健康，都会报告失败并写入 `data/startup-error.log`，不会仅凭 Start-Process 返回就声称服务可用。
+
+检查状态：`powershell -ExecutionPolicy Bypass -File .\status.ps1`。它验证 `/api/health` 的服务名称、项目根目录、PID、进程命令身份和实际 loopback 监听。重复启动会复用已有健康实例；`stop.ps1` 只终止经过相同身份核验的本项目进程树，不依赖可能过期或被复用的 PID 文件。
+
+**在 Orca worker 中运行时必须保留运行终端**：用 `orca terminal create --keep-open`，在该终端运行 `powershell -ExecutionPolicy Bypass -File <本项目start.ps1>`，或添加 `-Foreground`。仅从一次性 worker 工具中 Start-Process，可能随着执行环境清理退出。关闭 Orca 运行终端也可能终止子进程；不要关闭该终端。没有安装 Windows 计划任务或后台 scheduler，关机后需重新启动。
+
+本轮复现表明关闭一次性 Orca 终端会终止其测试 Node 子进程；保留终端中的服务在启动脚本退出后仍通过 HTTP/PID/监听核验。旧实例消失且无应用报错，与执行环境清理相符；旧日志没有记录确切 OS 退出原因，不能断言唯一原因。worker 完成后的存活应由协调端再检查 URL。
+
 官方 Codex 可通过后端环境变量 `CODEX_BIN` 指定可执行路径，启动脚本也会从正在运行的官方 Codex 进程发现路径。未登录仍可使用文件树、编辑器和命令终端。获取官方登录链接后由用户自行完成登录，再点击刷新；应用不代登录，不读认证文件，不接收或复制 tokens，不输出邮箱。
+
+右上角 **“模型 / API 连接”** 提供 ChatGPT 订阅与官方 OpenAI API 模式。API 方式先在后端启动窗口设置 `OPENAI_API_KEY` 和可选 `RESEARCH_MODEL`，重启服务后在页面点击“使用后端已配置的密钥”；后端调用官方 Codex `account/login/start(type:apiKey)`，密钥由官方 Codex 管理，页面只显示是否配置及模型名称，绝不返回密钥。更换模型后新建 Agent 会话。API 另计按量费用；本版没有任意兼容 API URL / 第三方 Agent 适配，不会假装已经支持。只有用户明确点击才切换 API 登录，开发验证没有用真实密钥发起登录或生成。
 
 ## 真实能力
 
@@ -49,9 +59,10 @@ npm.cmd test
 # 服务运行后，用应用 data 下独立 fixture 验证，不写用户项目：
 npm.cmd run smoke:ide
 npm.cmd run smoke:directories
+npm.cmd run smoke:lifecycle
 ```
 
-12 项单元验证通过，包括盘根、常用目录、中文空格路径、目录分页/筛选、隐藏属性、junction、项目选择、文件版本竞争、快照及官方协议 fixture 的事件/审批/取消/会话隔离；真实 HTTP 验证覆盖目录选择闭环、文件读写、SSE、PowerShell fixture 命令、退出码、进程树取消、官方握手/account read。协议 fixture 不是模型端到端验证，也不会被生产 UI 当作工具调用。测试演示工程保留在 `data/ide-fixture` 和 `data/directory-fixture`，不得当成用户研究资料。
+13 项单元验证通过，包括目录/文件边界、官方事件/审批/取消，以及 API 模式使用官方后端登录并不在配置响应中暴露密钥。实际 HTTP 验证覆盖目录选择、文件读写、SSE、命令与取消；生命周期验证覆盖健康身份、重复启动不重复进程、其他 checkout 启动拒绝且不改变原服务。协议 fixture 不是模型端到端验证，也不会被生产 UI 当作工具调用。测试演示文件只在 `data`，不得当成用户研究资料。
 
 当前官方 Codex 返回未登录，因此真实模型生成、模型文件修改及实际云端审批链路尚未验证；需用户自行登录后明确触发。本轮尝试 computer-use 枚举并选取现有 Chrome 窗口，但工具因无法核验当前浏览器 URL 是否允许而停止，未获取截图，未声称视觉交互通过。Monaco 本地打包约 2.3 MB，Vite 有 chunk 大小提示，构建成功。
 

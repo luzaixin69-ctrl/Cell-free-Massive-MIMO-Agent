@@ -10,6 +10,7 @@
     "build": "tsc --noEmit && vite build",
     "test": "tsx --test server/core.test.ts server/ide.test.ts server/directories.test.ts",
     "smoke:directories": "tsx server/directory-smoke.ts",
+    "smoke:lifecycle": "tsx server/lifecycle-smoke.ts",
     "smoke:ide": "tsx server/ide-smoke.ts",
     "smoke": "tsx server/smoke.ts",
     "start": "tsx server/index.ts"
