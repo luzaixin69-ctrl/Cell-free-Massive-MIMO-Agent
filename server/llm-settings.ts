@@ -52,7 +52,7 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
     baseUrl: '',
     defaultModel: '',
     requiresKey: true,
-    note: '任意支持 /chat/completions 的 OpenAI 兼容中转或自建网关。',
+    note: '任意支持 /chat/completions 的 OpenAI / LiteLLM 兼容中转或自建网关。',
   },
 ];
 
@@ -77,10 +77,51 @@ export type PublicModelSettings = {
   presets: ProviderPreset[];
 };
 
-export type ChatMessage = {
-  role: 'system' | 'user' | 'assistant';
-  content: string;
+export type ToolDefinition = {
+  type: 'function';
+  function: {
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+  };
 };
+
+export type ToolCall = {
+  id: string;
+  type: 'function';
+  function: {
+    name: string;
+    arguments: string;
+  };
+};
+
+export type ChatMessage =
+  | {role: 'system' | 'user'; content: string}
+  | {role: 'assistant'; content: string | null; tool_calls?: ToolCall[]}
+  | {role: 'tool'; tool_call_id: string; name?: string; content: string};
+
+export type ChatCompletionTurnResult = {
+  content: string;
+  toolCalls: ToolCall[];
+  finishReason?: string;
+};
+
+export class ToolsUnsupportedError extends Error {
+  readonly status: number;
+  readonly detail: string;
+  constructor(status: number, detail: string) {
+    super(
+      `当前模型或 API 中转站不支持工具调用 / Function Calling (HTTP ${status})${detail ? '：' + detail : ''}。`,
+    );
+    this.name = 'ToolsUnsupportedError';
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+export function looksLikeUrlApiKey(raw: string): boolean {
+  return /^https?:\/\//i.test((raw || '').trim());
+}
 
 export function maskApiKey(key: string): string {
   const trimmed = (key || '').trim();
@@ -213,6 +254,9 @@ export class ModelSettingsStore {
     if (patch.clearApiKey === true) {
       nextApiKey = '';
     } else if (typeof patch.apiKey === 'string' && patch.apiKey.trim()) {
+      if (looksLikeUrlApiKey(patch.apiKey)) {
+        throw Error('API Key 看起来填成了 Base URL（以 http:// 或 https:// 开头），请填写 sk- 开头的密钥。');
+      }
       nextApiKey = patch.apiKey.trim();
     }
 
@@ -255,7 +299,7 @@ export class ModelSettingsStore {
       baseUrl: this.state.baseUrl,
       mode: check.ready ? `API · ${this.state.model}` : 'API 待配置',
       message: check.ready
-        ? `已激活 ${presetName}（${this.state.model}），对话、润色与领域问答已统一生效。`
+        ? `已激活 ${presetName}（${this.state.model}），支持本地文件工具、审批修改、润色与领域问答。`
         : `自定义 API 尚未就绪：${check.reason}。请在“设置 -> 模型与 API”中完善配置。`,
       version: presetName,
     };
@@ -276,7 +320,21 @@ export class ModelSettingsStore {
       return {ok: false, latencyMs: 0, message: '请先填写 Model 名称再测试连接。'};
     }
     const presetId = draft?.presetId || this.state.presetId;
+    if (typeof draft?.apiKey === 'string' && looksLikeUrlApiKey(draft.apiKey)) {
+      return {
+        ok: false,
+        latencyMs: 0,
+        message: 'API Key 看起来填成了 Base URL，请填写 sk- 开头的密钥。',
+      };
+    }
     const apiKey = this.effectiveApiKey(draft);
+    if (looksLikeUrlApiKey(apiKey)) {
+      return {
+        ok: false,
+        latencyMs: 0,
+        message: '当前保存的 API Key 看起来是 Base URL，请重新填写 sk- 开头的密钥。',
+      };
+    }
     const keyOptional = presetId === 'ollama' || isLocalUrl(baseUrl);
     if (!apiKey && !keyOptional) {
       return {ok: false, latencyMs: 0, message: '未填写 API Key（本地 Ollama 除外，云端接口需要有效密钥）。'};
@@ -346,15 +404,18 @@ export class ModelSettingsStore {
     }
   }
 
-  async chatCompletion(
+  async chatCompletionWithTools(
     params: {
       messages: ChatMessage[];
+      tools?: ToolDefinition[];
+      toolChoice?: 'auto' | 'none';
       onDelta?: (text: string) => void;
       signal?: AbortSignal;
       temperature?: number;
+      stream?: boolean;
     },
     fetchImpl: typeof fetch = fetch,
-  ): Promise<string> {
+  ): Promise<ChatCompletionTurnResult> {
     const check = this.isOpenAiCompatibleReady();
     if (!check.ready) {
       throw Error(`自定义 API 未就绪：${check.reason}`);
@@ -362,19 +423,29 @@ export class ModelSettingsStore {
     const baseUrl = normalizeBaseUrl(this.state.baseUrl);
     const endpoint = `${baseUrl}/chat/completions`;
     const apiKey = this.effectiveApiKey();
+    if (looksLikeUrlApiKey(apiKey)) {
+      throw Error('API Key 看起来填成了 Base URL，请前往“设置 -> 模型与 API”改为 sk- 开头的密钥。');
+    }
     const headers: Record<string, string> = {'Content-Type': 'application/json'};
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+    const wantStream = params.stream !== undefined ? params.stream : !!params.onDelta;
+    const payload: Record<string, unknown> = {
+      model: this.state.model,
+      messages: params.messages,
+      stream: wantStream,
+      temperature: params.temperature ?? 0.2,
+    };
+    if (params.tools && params.tools.length > 0) {
+      payload.tools = params.tools;
+      payload.tool_choice = params.toolChoice ?? 'auto';
+    }
 
     const resp = await fetchImpl(endpoint, {
       method: 'POST',
       headers,
       signal: params.signal,
-      body: JSON.stringify({
-        model: this.state.model,
-        messages: params.messages,
-        stream: !!params.onDelta,
-        temperature: params.temperature ?? 0.2,
-      }),
+      body: JSON.stringify(payload),
     });
 
     if (!resp.ok) {
@@ -384,49 +455,289 @@ export class ModelSettingsStore {
         const parsed = JSON.parse(errBody);
         detail = parsed?.error?.message || parsed?.message || '';
       } catch {
-        detail = errBody.slice(0, 200);
+        detail = errBody.slice(0, 240);
+      }
+      if (
+        params.tools &&
+        params.tools.length > 0 &&
+        (resp.status === 400 || resp.status === 422) &&
+        /tool|function|unsupported|not support|does not support|unrecognized|extra_forbidden/i.test(
+          detail || errBody,
+        )
+      ) {
+        throw new ToolsUnsupportedError(resp.status, detail);
       }
       throw Error(`API 请求失败 (HTTP ${resp.status})${detail ? '：' + detail : ''}`);
     }
 
-    const contentType = resp.headers.get('content-type') || '';
-    if (params.onDelta && contentType.includes('text/event-stream') && resp.body) {
-      const reader = resp.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-      let full = '';
-      while (true) {
-        const {value, done} = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, {stream: true});
-        let idx: number;
-        while ((idx = buffer.indexOf('\n')) >= 0) {
-          const line = buffer.slice(0, idx).trim();
-          buffer = buffer.slice(idx + 1);
-          if (!line.startsWith('data:')) continue;
-          const payload = line.slice(5).trim();
-          if (!payload || payload === '[DONE]') continue;
-          try {
-            const chunk = JSON.parse(payload);
-            const delta = chunk?.choices?.[0]?.delta?.content;
-            if (typeof delta === 'string' && delta) {
-              full += delta;
-              params.onDelta(delta);
-            }
-          } catch {
-            // ignore malformed sse chunk
-          }
-        }
-      }
-      return full;
+    const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+    const isSse = contentType.includes('text/event-stream');
+
+    if (wantStream && isSse && resp.body) {
+      return parseSseChatCompletionStream(resp.body, params.onDelta);
     }
 
-    const data: any = await resp.json();
-    const content = data?.choices?.[0]?.message?.content;
-    if (typeof content !== 'string') {
-      throw Error('API 返回结构中缺少 choices[0].message.content。');
+    const rawText = await resp.text();
+    // Some proxies omit text/event-stream Content-Type even when returning SSE data: lines
+    if (rawText.trimStart().startsWith('data:')) {
+      return parseSseChatCompletionText(rawText, params.onDelta);
     }
-    if (params.onDelta && content) params.onDelta(content);
-    return content;
+
+    let data: any;
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      throw Error(`API 返回了非 JSON 响应：${rawText.slice(0, 200)}`);
+    }
+    return extractNonStreamingCompletion(data, params.onDelta);
   }
+
+  async chatCompletion(
+    params: {
+      messages: ChatMessage[];
+      onDelta?: (text: string) => void;
+      signal?: AbortSignal;
+      temperature?: number;
+    },
+    fetchImpl: typeof fetch = fetch,
+  ): Promise<string> {
+    const res = await this.chatCompletionWithTools(params, fetchImpl);
+    return res.content;
+  }
+}
+
+type PartialToolCall = {
+  index?: number;
+  id: string;
+  name: string;
+  arguments: string;
+};
+
+function mergeStreamToolCallDelta(calls: PartialToolCall[], deltaTc: any) {
+  if (!deltaTc || typeof deltaTc !== 'object') return;
+  const hasIndex = typeof deltaTc.index === 'number' && Number.isInteger(deltaTc.index) && deltaTc.index >= 0;
+  const incomingId = typeof deltaTc.id === 'string' && deltaTc.id.trim() ? deltaTc.id.trim() : '';
+  const incomingName =
+    typeof deltaTc.function?.name === 'string' ? deltaTc.function.name : '';
+  const incomingArgsRaw = deltaTc.function?.arguments;
+  const incomingArgs =
+    typeof incomingArgsRaw === 'string'
+      ? incomingArgsRaw
+      : incomingArgsRaw !== undefined && incomingArgsRaw !== null
+        ? JSON.stringify(incomingArgsRaw)
+        : '';
+
+  let slot: PartialToolCall | undefined;
+  if (hasIndex) {
+    slot = calls.find((c) => c.index === deltaTc.index);
+  }
+  if (!slot && incomingId) {
+    slot = calls.find((c) => c.id === incomingId);
+  }
+  if (!slot && !hasIndex && !incomingId && calls.length > 0) {
+    const last = calls[calls.length - 1];
+    // If a proxy omits both index and id on continuation chunks, attach to last slot unless a new tool name clearly starts after valid JSON
+    const lastLooksComplete = last.name.length > 0 && looksLikeCompleteJsonObject(last.arguments);
+    if (!(incomingName && lastLooksComplete)) {
+      slot = last;
+    }
+  }
+
+  if (!slot) {
+    slot = {
+      index: hasIndex ? deltaTc.index : calls.length,
+      id: incomingId || `call_${calls.length + 1}`,
+      name: '',
+      arguments: '',
+    };
+    calls.push(slot);
+  }
+
+  if (incomingId) slot.id = incomingId;
+  if (incomingName) {
+    if (!slot.name) {
+      slot.name = incomingName;
+    } else if (slot.name !== incomingName && !incomingName.startsWith(slot.name)) {
+      // Handles chunked function names without duplicating proxies that repeat the full name
+      slot.name += incomingName;
+    } else if (incomingName.length > slot.name.length && incomingName.startsWith(slot.name)) {
+      slot.name = incomingName;
+    }
+  }
+  if (incomingArgs) {
+    slot.arguments += incomingArgs;
+  }
+}
+
+function looksLikeCompleteJsonObject(raw: string): boolean {
+  const s = raw.trim();
+  if (!s.startsWith('{') || !s.endsWith('}')) return false;
+  try {
+    const parsed = JSON.parse(s);
+    return parsed !== null && typeof parsed === 'object';
+  } catch {
+    return false;
+  }
+}
+
+function normalizeContentField(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part: any) => (typeof part === 'string' ? part : typeof part?.text === 'string' ? part.text : ''))
+      .join('');
+  }
+  return '';
+}
+
+function finalizeToolCalls(calls: PartialToolCall[]): ToolCall[] {
+  return calls
+    .filter((c) => c.name.trim().length > 0)
+    .sort((a, b) => (a.index ?? 0) - (b.index ?? 0))
+    .map((c, idx) => ({
+      id: c.id || `call_${idx + 1}`,
+      type: 'function',
+      function: {
+        name: c.name.trim(),
+        arguments: c.arguments || '{}',
+      },
+    }));
+}
+
+function processSseLine(
+  line: string,
+  state: {content: string; calls: PartialToolCall[]; finishReason?: string},
+  onDelta?: (text: string) => void,
+) {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('data:')) return;
+  const payload = trimmed.slice(5).trim();
+  if (!payload || payload === '[DONE]') return;
+  let chunk: any;
+  try {
+    chunk = JSON.parse(payload);
+  } catch {
+    return;
+  }
+  const choice = chunk?.choices?.[0];
+  if (!choice) return;
+  if (typeof choice.finish_reason === 'string' && choice.finish_reason) {
+    state.finishReason = choice.finish_reason;
+  }
+
+  const delta = choice.delta;
+  if (delta && typeof delta === 'object') {
+    const text = normalizeContentField(delta.content);
+    if (text) {
+      state.content += text;
+      onDelta?.(text);
+    }
+    if (Array.isArray(delta.tool_calls)) {
+      for (const tc of delta.tool_calls) {
+        mergeStreamToolCallDelta(state.calls, tc);
+      }
+    } else if (delta.function_call && typeof delta.function_call === 'object') {
+      mergeStreamToolCallDelta(state.calls, {index: 0, id: 'call_legacy_0', function: delta.function_call});
+    }
+    return;
+  }
+
+  // Some proxies send a non-delta message object inside an SSE frame
+  if (choice.message && typeof choice.message === 'object') {
+    const text = normalizeContentField(choice.message.content);
+    if (text && !state.content) {
+      state.content += text;
+      onDelta?.(text);
+    }
+    if (Array.isArray(choice.message.tool_calls)) {
+      for (let i = 0; i < choice.message.tool_calls.length; i++) {
+        const tc = choice.message.tool_calls[i];
+        mergeStreamToolCallDelta(state.calls, {index: i, ...tc});
+      }
+    } else if (choice.message.function_call) {
+      mergeStreamToolCallDelta(state.calls, {
+        index: 0,
+        id: 'call_legacy_0',
+        function: choice.message.function_call,
+      });
+    }
+  }
+}
+
+async function parseSseChatCompletionStream(
+  body: ReadableStream<Uint8Array>,
+  onDelta?: (text: string) => void,
+): Promise<ChatCompletionTurnResult> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  const state: {content: string; calls: PartialToolCall[]; finishReason?: string} = {
+    content: '',
+    calls: [],
+  };
+  while (true) {
+    const {value, done} = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, {stream: true});
+    let idx: number;
+    while ((idx = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, idx);
+      buffer = buffer.slice(idx + 1);
+      processSseLine(line, state, onDelta);
+    }
+  }
+  if (buffer.trim()) {
+    processSseLine(buffer, state, onDelta);
+  }
+  return {
+    content: state.content,
+    toolCalls: finalizeToolCalls(state.calls),
+    finishReason: state.finishReason,
+  };
+}
+
+function parseSseChatCompletionText(
+  rawText: string,
+  onDelta?: (text: string) => void,
+): ChatCompletionTurnResult {
+  const state: {content: string; calls: PartialToolCall[]; finishReason?: string} = {
+    content: '',
+    calls: [],
+  };
+  for (const line of rawText.split(/\r?\n/)) {
+    processSseLine(line, state, onDelta);
+  }
+  return {
+    content: state.content,
+    toolCalls: finalizeToolCalls(state.calls),
+    finishReason: state.finishReason,
+  };
+}
+
+function extractNonStreamingCompletion(
+  data: any,
+  onDelta?: (text: string) => void,
+): ChatCompletionTurnResult {
+  const choice = data?.choices?.[0];
+  const msg = choice?.message;
+  if (!msg || typeof msg !== 'object') {
+    throw Error('API 返回结构中缺少 choices[0].message。');
+  }
+  const content = normalizeContentField(msg.content);
+  const calls: PartialToolCall[] = [];
+  if (Array.isArray(msg.tool_calls)) {
+    for (let i = 0; i < msg.tool_calls.length; i++) {
+      const tc = msg.tool_calls[i];
+      mergeStreamToolCallDelta(calls, {index: i, ...tc});
+    }
+  } else if (msg.function_call && typeof msg.function_call === 'object') {
+    mergeStreamToolCallDelta(calls, {index: 0, id: 'call_legacy_0', function: msg.function_call});
+  }
+  const toolCalls = finalizeToolCalls(calls);
+  if (content && onDelta) onDelta(content);
+  return {
+    content,
+    toolCalls,
+    finishReason: typeof choice?.finish_reason === 'string' ? choice.finish_reason : undefined,
+  };
 }

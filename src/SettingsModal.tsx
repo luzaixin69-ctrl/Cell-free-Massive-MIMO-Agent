@@ -1,5 +1,6 @@
 import {useEffect, useState} from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   Cpu,
   ExternalLink,
@@ -139,7 +140,13 @@ export default function SettingsModal({
     setFormError('');
   };
 
+  const apiKeyLooksLikeUrl = /^https?:\/\//i.test(apiKeyInput.trim());
+
   const handleSaveModel = async () => {
+    if (mode === 'openai-compatible' && apiKeyLooksLikeUrl) {
+      setFormError('这里看起来填成了 Base URL，请填写 sk- 开头的密钥。');
+      return;
+    }
     setBusy(true);
     setFormError('');
     try {
@@ -161,7 +168,7 @@ export default function SettingsModal({
       onModelUpdated(res.status, res.settings);
       onNotify(
         mode === 'openai-compatible'
-          ? `已保存并激活自定义 API（${res.settings.model}），对话、润色与问答已同步生效。`
+          ? `已保存并激活自定义 API（${res.settings.model}），本地文件工具、对话、润色与问答已同步生效。`
           : '已切换为 Codex 本机订阅模式。',
       );
     } catch (e) {
@@ -172,6 +179,13 @@ export default function SettingsModal({
   };
 
   const handleTestConnection = async () => {
+    if (mode === 'openai-compatible' && apiKeyLooksLikeUrl) {
+      setTestResult({
+        ok: false,
+        message: '这里看起来填成了 Base URL，请填写 sk- 开头的密钥。',
+      });
+      return;
+    }
     setTesting(true);
     setFormError('');
     setTestResult(undefined);
@@ -371,7 +385,7 @@ export default function SettingsModal({
                     }}
                   >
                     <strong>自定义 OpenAI 兼容 API</strong>
-                    <small>支持 OpenAI、DeepSeek、OpenRouter、本地 Ollama 等接口，对话/润色/问答统一生效。</small>
+                    <small>支持 OpenAI、LiteLLM、DeepSeek、OpenRouter、本地 Ollama 等，完整支持本地读写与审批。</small>
                   </button>
                 </div>
 
@@ -495,11 +509,13 @@ export default function SettingsModal({
                         <div className="key-input-row">
                           <input
                             type={showKey ? 'text' : 'password'}
+                            className={apiKeyLooksLikeUrl ? 'input-invalid' : ''}
                             value={apiKeyInput}
                             onChange={(e) => {
                               setApiKeyInput(e.target.value);
                               if (e.target.value) setClearApiKey(false);
                               setTestResult(undefined);
+                              setFormError('');
                             }}
                             placeholder={
                               settings?.hasApiKey && !clearApiKey
@@ -532,6 +548,12 @@ export default function SettingsModal({
                             </button>
                           )}
                         </div>
+                        {apiKeyLooksLikeUrl && (
+                          <div className="api-key-warning" role="alert">
+                            <AlertTriangle size={15} />
+                            <span>这里看起来填成了 Base URL，请填写 sk- 开头的密钥</span>
+                          </div>
+                        )}
                       </label>
                     </div>
                   </div>

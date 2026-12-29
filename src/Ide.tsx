@@ -1,27 +1,35 @@
 import {useEffect, useRef, useState} from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowUp,
   BookOpen,
+  CheckCircle2,
   ChevronDown,
+  FileCode2,
   FileSearch,
   FileText,
   FolderOpen,
   FolderSearch,
   Image as ImageIcon,
   Loader2,
+  Lock,
   Maximize2,
   MessageSquare,
   Minimize2,
   PanelLeft,
   PanelRight,
+  Pencil,
   Plus,
+  Search,
   Settings,
+  ShieldAlert,
   Sparkles,
   TerminalSquare,
   Trash2,
   Wrench,
   X,
+  XCircle,
 } from 'lucide-react';
 import DirectoryPicker from './DirectoryPicker';
 import {CodeEditor, FileDiff} from './editor';
@@ -61,7 +69,7 @@ async function api<T = any>(path: string, body?: unknown, method?: string): Prom
   return data;
 }
 const ide = (p: string, b?: unknown, method?: string) => api('/ide' + p, b, method);
-const perm = (s: string) => (s === 'read-only' || s === 'readOnly' ? '只读' : '工作区可写');
+const perm = (s: string) => (s === 'read-only' || s === 'readOnly' ? '只读' : '允许写入');
 
 export default function Ide() {
   const [prefs, setPrefs] = useState<UiPreferences>(() => loadUiPreferences());
@@ -116,12 +124,73 @@ export default function Ide() {
   const [connection, setConnection] = useState('本地服务');
   const [terminalConfirm, setTerminalConfirm] = useState(false);
   const chatEnd = useRef<HTMLDivElement>(null);
+  const tabsRef = useRef<FileTab[]>([]);
+  const expandedRef = useRef<Set<string>>(new Set());
+  tabsRef.current = tabs;
+  expandedRef.current = expanded;
 
   const project = projects.find((p) => p.id === projectId);
   const session = sessions.find((s) => s.id === sessionId);
   const file = tabs.find((t) => t.path === activePath);
   const running = session && ['running', 'canceling'].includes(session.status);
   const activeJob = jobs.find((j) => j.id === terminalId) || jobs.at(-1);
+  const effectivePermission: 'read-only' | 'workspace-write' =
+    session?.permission === 'read-only'
+      ? 'read-only'
+      : session?.permission === 'workspace-write'
+        ? 'workspace-write'
+        : permission === 'read-only'
+          ? 'read-only'
+          : 'workspace-write';
+
+  const refreshFileTree = async (pid: string) => {
+    if (!pid) return;
+    try {
+      const rootList = await ide('/tree?projectId=' + pid);
+      const nextTrees: Record<string, Entry[]> = {'': rootList};
+      const expandedDirs = [...expandedRef.current];
+      await Promise.all(
+        expandedDirs.map(async (dirPath) => {
+          try {
+            nextTrees[dirPath] = await ide(
+              '/tree?projectId=' + pid + '&path=' + encodeURIComponent(dirPath),
+            );
+          } catch {
+            // directory might no longer exist
+          }
+        }),
+      );
+      setTrees(nextTrees);
+    } catch {
+      // ignore transient refresh failure
+    }
+  };
+
+  const syncOpenFileFromDisk = async (pid: string, savedPath?: string) => {
+    if (!pid || !savedPath) return;
+    const normalized = savedPath.replaceAll('\\', '/').replace(/^\.\//, '');
+    const openTab = tabsRef.current.find((t) => t.path === normalized);
+    if (!openTab) return;
+    if (openTab.content !== openTab.disk) {
+      setNotice(
+        `文件「${normalized}」已被 Agent 更新，但你在编辑器中有未保存改动；可核对后点击「从磁盘重读」。`,
+      );
+      return;
+    }
+    try {
+      const fresh = await ide(
+        '/file?projectId=' + pid + '&path=' + encodeURIComponent(normalized),
+      );
+      setTabs((current) =>
+        current.map((t) =>
+          t.path === normalized && t.content === t.disk ? {...fresh, disk: fresh.content} : t,
+        ),
+      );
+      setPreview((prev: any) => (prev?.path === normalized ? undefined : prev));
+    } catch {
+      // ignore transient sync error
+    }
+  };
 
   useEffect(() => {
     applyUiPreferences(prefs);
@@ -189,7 +258,18 @@ export default function Ide() {
     source.onerror = () => setConnection('正在重连');
     source.onmessage = (e) => {
       const event = JSON.parse(e.data) as Event;
-      if (event.type === 'file-saved') setNotice(`磁盘文件已保存：${event.path}`);
+      if (event.type === 'file-saved') {
+        setNotice(
+          event.source === 'agent'
+            ? `Agent 已写入并同步本地文件：${event.path}`
+            : `磁盘文件已保存：${event.path}`,
+        );
+        void refreshFileTree(projectId);
+        void syncOpenFileFromDisk(projectId, event.path);
+      }
+      if (event.type === 'workspace-refresh') {
+        void refreshFileTree(projectId);
+      }
       if (event.sessionId)
         setSessions((current) =>
           current.map((s) => {
@@ -201,6 +281,10 @@ export default function Ide() {
             return {
               ...s,
               status,
+              permission:
+                event.type === 'session-permission' && event.permission
+                  ? event.permission
+                  : s.permission,
               actualPermission:
                 event.type === 'session-permission' ? event.actualPermission : s.actualPermission,
               events: [...s.events, event].slice(-1500),
@@ -244,7 +328,13 @@ export default function Ide() {
   }, [projectId]);
 
   useEffect(() => {
-    if (session?.events.some((e) => ['user-message', 'agent-delta', 'agent-error'].includes(e.type))) {
+    if (
+      session?.events.some((e) =>
+        ['user-message', 'agent-delta', 'agent-item', 'agent-status', 'agent-error', 'approval'].includes(
+          e.type,
+        ),
+      )
+    ) {
       chatEnd.current?.scrollIntoView({block: 'end'});
     }
   }, [session?.events.length]);
@@ -418,6 +508,30 @@ export default function Ide() {
       setSessions((list) => [...list, s]);
       setSessionId(s.id);
     });
+
+  const switchPermission = (next: 'read-only' | 'workspace-write') => {
+    setPermission(next);
+    if (!session || running || session.permission === next) return;
+    void work(async () => {
+      const updated = await ide(
+        '/sessions/' + session.id + '/permission',
+        {permission: next},
+        'PUT',
+      );
+      setSessions((list) =>
+        list.map((s) =>
+          s.id === session.id
+            ? {...s, permission: updated.permission, actualPermission: updated.actualPermission}
+            : s,
+        ),
+      );
+      setNotice(
+        next === 'workspace-write'
+          ? '已切换为「允许写入」模式：Agent 改写文件或执行命令前会弹出审批卡片。'
+          : '已切换为「只读」模式：Agent 仅可浏览与阅读本地文件，不会修改磁盘。',
+      );
+    }, true);
+  };
 
   const sendTask = () =>
     work(async () => {
@@ -726,7 +840,7 @@ export default function Ide() {
               value={permission}
               onChange={(e) => setPermission(e.target.value)}
             >
-              <option value="workspace-write">新会话：工作区可写</option>
+              <option value="workspace-write">新会话：允许写入</option>
               <option value="read-only">新会话：只读</option>
             </select>
             <div className="session-list">
@@ -792,9 +906,14 @@ export default function Ide() {
                 )}
 
                 {session?.events.some((e) =>
-                  ['user-message', 'agent-delta', 'agent-item', 'agent-error'].includes(e.type),
+                  ['user-message', 'agent-delta', 'agent-item', 'agent-status', 'agent-error'].includes(
+                    e.type,
+                  ),
                 ) ? (
-                  <Conversation events={session.events} />
+                  <Conversation
+                    events={session.events}
+                    onOpenFile={(filePath, line) => void openFile(filePath, line)}
+                  />
                 ) : (
                   <div className="agent-empty">
                     <div className="welcome-mark">
@@ -913,37 +1032,77 @@ export default function Ide() {
                 )}
 
                 {approvals.map((a) => (
-                  <div className="approval-card" key={a.approvalId}>
-                    <b>{a.kind === 'command' ? '命令执行审批' : '文件写入审批'}</b>
+                  <div className="approval-card" key={a.approvalId} data-kind={a.kind}>
+                    <div className="approval-card-head">
+                      <ShieldAlert size={17} />
+                      <b>
+                        {a.kind === 'command'
+                          ? '命令执行审批'
+                          : a.details.isNewFile
+                            ? '新建文件审批'
+                            : '文件写入审批'}
+                      </b>
+                      {a.kind === 'file' &&
+                        (a.details.addedLines !== undefined || a.details.removedLines !== undefined) && (
+                          <span className="diff-stat-pill">
+                            <em className="stat-add">+{a.details.addedLines ?? 0}</em>
+                            <em className="stat-del">-{a.details.removedLines ?? 0}</em>
+                          </span>
+                        )}
+                    </div>
                     {a.details.reason && <p>{a.details.reason}</p>}
-                    {a.details.command && <pre>{a.details.command}</pre>}
-                    {a.details.cwd && <small>目录：{a.details.cwd}</small>}
+                    {a.details.command && (
+                      <div className="approval-cmd-box">
+                        <span className="approval-cmd-prefix">PS &gt;</span>
+                        <pre>{a.details.command}</pre>
+                      </div>
+                    )}
+                    {a.details.cwd && <small>工作目录：{a.details.cwd}</small>}
                     {a.details.grantRoot && <small>写入范围：{a.details.grantRoot}</small>}
                     {a.details.changes?.map((c: any, i: number) => (
-                      <details key={i} open>
-                        <summary>{c.path}</summary>
-                        <pre>{c.diff}</pre>
+                      <details className="approval-diff-details" key={i} open>
+                        <summary>
+                          <FileCode2 size={14} />
+                          <span>{c.path}</span>
+                          {c.isNewFile && <em className="badge-new">新建</em>}
+                        </summary>
+                        <UnifiedDiffView diff={c.diff || ''} />
                       </details>
                     ))}
-                    <div>
-                      {[
-                        ['accept', '本次允许'],
-                        ['decline', '拒绝'],
-                        ['cancel', '取消'],
-                      ].map(([decision, title]) => (
-                        <button
-                          key={decision}
-                          className={decision === 'accept' ? 'primary' : ''}
-                          onClick={() =>
-                            work(async () => {
-                              await ide('/approvals/' + a.approvalId, {decision});
-                            })
-                          }
-                          disabled={busy}
-                        >
-                          {title}
-                        </button>
-                      ))}
+                    <div className="approval-actions">
+                      <button
+                        className="primary"
+                        onClick={() =>
+                          work(async () => {
+                            await ide('/approvals/' + a.approvalId, {decision: 'accept'});
+                          })
+                        }
+                        disabled={busy}
+                      >
+                        <CheckCircle2 size={15} />
+                        {a.kind === 'command' ? '批准并执行' : '批准并写入'}
+                      </button>
+                      <button
+                        onClick={() =>
+                          work(async () => {
+                            await ide('/approvals/' + a.approvalId, {decision: 'decline'});
+                          })
+                        }
+                        disabled={busy}
+                      >
+                        <XCircle size={15} /> 拒绝
+                      </button>
+                      <button
+                        className="danger"
+                        onClick={() =>
+                          work(async () => {
+                            await ide('/approvals/' + a.approvalId, {decision: 'cancel'});
+                          })
+                        }
+                        disabled={busy}
+                      >
+                        取消任务
+                      </button>
                     </div>
                   </div>
                 ))}
@@ -956,7 +1115,7 @@ export default function Ide() {
                     aria-label="Agent 任务"
                     value={task}
                     onChange={(e) => setTask(e.target.value)}
-                    placeholder="描述你的科研任务，或选择一个示例…"
+                    placeholder="描述你的科研任务，例如：查看当前项目目录结构、阅读 Main_Document.tex 或修改仿真参数…"
                     onKeyDown={(e) => {
                       if (
                         (e.ctrlKey || e.metaKey) &&
@@ -997,6 +1156,39 @@ export default function Ide() {
                       <Wrench size={16} />
                       <span>科研工具</span>
                     </button>
+
+                    <div
+                      className="permission-toggle"
+                      role="group"
+                      aria-label="当前会话本地文件权限"
+                      title={
+                        running
+                          ? '任务执行中，完成后可切换权限'
+                          : '切换只读或允许写入权限（写入与命令均需经你审批）'
+                      }
+                    >
+                      <button
+                        type="button"
+                        className={effectivePermission === 'read-only' ? 'active readonly' : ''}
+                        disabled={!!running || busy}
+                        aria-pressed={effectivePermission === 'read-only'}
+                        onClick={() => switchPermission('read-only')}
+                      >
+                        <Lock size={13} />
+                        <span>只读</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={effectivePermission === 'workspace-write' ? 'active writable' : ''}
+                        disabled={!!running || busy}
+                        aria-pressed={effectivePermission === 'workspace-write'}
+                        onClick={() => switchPermission('workspace-write')}
+                      >
+                        <Pencil size={13} />
+                        <span>允许写入</span>
+                      </button>
+                    </div>
+
                     <button className="composer-model" onClick={() => openSettings('model')}>
                       <span className={`status-dot ${model.loggedIn ? 'ok' : 'warn'}`} />
                       <span>{model.loggedIn ? model.mode : '连接模型'}</span>
@@ -1015,10 +1207,10 @@ export default function Ide() {
                 </div>
                 <div className="composer-caption">
                   <span>{project ? project.name : '尚未打开本地项目'}</span>
-                  <span>
-                    {model.providerMode === 'openai-compatible'
-                      ? 'OpenAI 兼容 API 对话模式 · 原稿只读保护'
-                      : `${perm(session?.actualPermission || session?.permission || permission)} · 按需审批`}
+                  <span className={`perm-hint ${effectivePermission}`}>
+                    {effectivePermission === 'read-only'
+                      ? '只读模式：可浏览和阅读本地文件；切换到“允许写入”后可经你审批修改本地文件'
+                      : '允许写入：可经你审批修改本地文件与执行终端命令'}
                   </span>
                 </div>
               </div>
@@ -1353,6 +1545,7 @@ export default function Ide() {
                   .filter((e) =>
                     [
                       'agent-item',
+                      'agent-status',
                       'command-output',
                       'agent-diff',
                       'turn-started',
@@ -1528,27 +1721,116 @@ function fileGlyph(name: string) {
                   : '≡';
 }
 
-function Conversation({events}: {events: Event[]}) {
-  const rows: {id: string; role: string; text: string}[] = [];
+function UnifiedDiffView({diff}: {diff: string}) {
+  const lines = (diff || '').split('\n');
+  return (
+    <pre className="unified-diff">
+      {lines.map((line, idx) => {
+        const cls =
+          line.startsWith('+++') || line.startsWith('---')
+            ? 'ud-file'
+            : line.startsWith('@@')
+              ? 'ud-hunk'
+              : line.startsWith('+')
+                ? 'ud-add'
+                : line.startsWith('-')
+                  ? 'ud-del'
+                  : 'ud-ctx';
+        return (
+          <span className={cls} key={idx}>
+            {line}
+            {'\n'}
+          </span>
+        );
+      })}
+    </pre>
+  );
+}
+
+function toolMeta(toolName?: string) {
+  switch (toolName) {
+    case 'list_directory':
+      return {label: '浏览目录', Icon: FolderOpen};
+    case 'read_file':
+      return {label: '读取文件', Icon: FileText};
+    case 'search_files':
+      return {label: '搜索项目', Icon: Search};
+    case 'edit_file':
+      return {label: '修改文件', Icon: Pencil};
+    case 'write_file':
+      return {label: '写入文件', Icon: FileCode2};
+    case 'run_command':
+      return {label: '执行命令', Icon: TerminalSquare};
+    default:
+      return {label: toolName || '工具调用', Icon: Wrench};
+  }
+}
+
+function toolStatusLabel(status?: string) {
+  switch (status) {
+    case 'inProgress':
+      return '执行中…';
+    case 'completed':
+      return '已完成';
+    case 'declined':
+      return '已拒绝';
+    case 'blocked':
+      return '只读拦截';
+    case 'canceled':
+      return '已取消';
+    case 'error':
+      return '失败';
+    default:
+      return status || '';
+  }
+}
+
+type TimelineRow =
+  | {kind: 'chat'; id: string; role: 'user' | 'agent' | 'error' | 'status' | 'notice'; text: string}
+  | {kind: 'tool'; id: string; item: any};
+
+function Conversation({
+  events,
+  onOpenFile,
+}: {
+  events: Event[];
+  onOpenFile?: (path: string, line?: number) => void;
+}) {
+  const rows: TimelineRow[] = [];
   for (const e of events) {
-    if (e.type === 'user-message') rows.push({id: String(e.id), role: 'user', text: e.text});
-    if (e.type === 'agent-delta') {
-      let r = rows.find((x) => x.id === e.itemId);
-      if (!r) {
-        r = {id: e.itemId, role: 'agent', text: ''};
+    if (e.type === 'user-message') {
+      rows.push({kind: 'chat', id: String(e.id), role: 'user', text: e.text});
+    } else if (e.type === 'agent-delta') {
+      let r = rows.find((x) => x.kind === 'chat' && x.id === e.itemId);
+      if (!r || r.kind !== 'chat') {
+        r = {kind: 'chat', id: e.itemId, role: 'agent', text: ''};
         rows.push(r);
       }
       r.text += e.text;
-    }
-    if (e.type === 'agent-item' && e.item?.type === 'agentMessage' && e.phase === 'completed') {
-      const r = rows.find((x) => x.id === e.item.id);
-      if (r) r.text = e.item.text;
-      else rows.push({id: e.item.id, role: 'agent', text: e.item.text});
-    }
-    if (e.type === 'agent-error' || e.type === 'unsupported-request')
-      rows.push({id: String(e.id), role: 'error', text: e.message});
-    if (e.type === 'turn-completed')
+    } else if (e.type === 'agent-item' && e.item?.type === 'agentMessage' && e.phase === 'completed') {
+      const r = rows.find((x) => x.kind === 'chat' && x.id === e.item.id);
+      if (r && r.kind === 'chat') r.text = e.item.text;
+      else rows.push({kind: 'chat', id: e.item.id, role: 'agent', text: e.item.text});
+    } else if (
+      e.type === 'agent-item' &&
+      (e.item?.type === 'toolCall' ||
+        e.item?.type === 'commandExecution' ||
+        e.item?.type === 'fileChange')
+    ) {
+      const itemId = e.item.id || String(e.id);
+      const existing = rows.find((x) => x.kind === 'tool' && x.id === itemId);
+      if (existing && existing.kind === 'tool') {
+        existing.item = {...existing.item, ...e.item};
+      } else {
+        rows.push({kind: 'tool', id: itemId, item: e.item});
+      }
+    } else if (e.type === 'agent-status' && e.message) {
+      rows.push({kind: 'chat', id: String(e.id), role: 'notice', text: e.message});
+    } else if (e.type === 'agent-error' || e.type === 'unsupported-request') {
+      rows.push({kind: 'chat', id: String(e.id), role: 'error', text: e.message});
+    } else if (e.type === 'turn-completed') {
       rows.push({
+        kind: 'chat',
         id: String(e.id),
         role: 'status',
         text:
@@ -1558,23 +1840,107 @@ function Conversation({events}: {events: Event[]}) {
               ? '任务已取消'
               : '任务结束：' + e.status,
       });
+    }
   }
+
   return (
     <>
-      {rows.map((r) => (
-        <div className={'chat-message ' + r.role} key={r.id}>
-          <div>
-            {r.role === 'user'
-              ? '你'
-              : r.role === 'agent'
-                ? '科研助手'
-                : r.role === 'error'
-                  ? '执行提示'
-                  : '任务状态'}
+      {rows.map((r) => {
+        if (r.kind === 'tool') {
+          const item = r.item;
+          const isToolCall = item.type === 'toolCall';
+          const toolName = isToolCall
+            ? item.toolName
+            : item.type === 'commandExecution'
+              ? 'run_command'
+              : 'edit_file';
+          const {label, Icon} = toolMeta(toolName);
+          const status = item.status || 'completed';
+          const primaryText =
+            item.summary || item.argsSummary || item.command || item.path || '';
+          const diffText =
+            item.diff ||
+            (Array.isArray(item.changes) && item.changes[0]?.diff ? item.changes[0].diff : '');
+          const previewText = item.outputPreview || item.aggregatedOutput || '';
+          const canOpenFile =
+            onOpenFile &&
+            item.path &&
+            ['read_file', 'edit_file', 'write_file'].includes(toolName) &&
+            status !== 'error';
+
+          return (
+            <div className={`tool-step-card status-${status}`} key={r.id}>
+              <div className="tool-step-head">
+                <span className="tool-step-icon">
+                  {status === 'inProgress' ? (
+                    <Loader2 size={14} className="spin" />
+                  ) : (
+                    <Icon size={14} />
+                  )}
+                </span>
+                <strong className="tool-step-label">{label}</strong>
+                <span className="tool-step-summary" title={primaryText}>
+                  {primaryText}
+                </span>
+                {item.addedLines !== undefined && item.removedLines !== undefined && (
+                  <span className="diff-stat-pill">
+                    <em className="stat-add">+{item.addedLines}</em>
+                    <em className="stat-del">-{item.removedLines}</em>
+                  </span>
+                )}
+                {canOpenFile && (
+                  <button
+                    type="button"
+                    className="tool-open-file-btn"
+                    onClick={() => onOpenFile(item.path, item.startLine)}
+                    title={`在编辑器打开 ${item.path}`}
+                  >
+                    打开文件
+                  </button>
+                )}
+                <span className={`tool-step-badge status-${status}`}>
+                  {toolStatusLabel(status)}
+                </span>
+              </div>
+              {diffText ? (
+                <details className="tool-step-details" open={status === 'completed'}>
+                  <summary>查看修改差异（{item.path || 'diff'}）</summary>
+                  <UnifiedDiffView diff={diffText} />
+                </details>
+              ) : previewText ? (
+                <details className="tool-step-details">
+                  <summary>查看工具返回详情</summary>
+                  <pre className="tool-step-output">{previewText}</pre>
+                </details>
+              ) : null}
+            </div>
+          );
+        }
+
+        if (r.role === 'notice') {
+          return (
+            <div className="chat-message notice" key={r.id}>
+              <AlertTriangle size={16} />
+              <span>{r.text}</span>
+            </div>
+          );
+        }
+
+        return (
+          <div className={'chat-message ' + r.role} key={r.id}>
+            <div>
+              {r.role === 'user'
+                ? '你'
+                : r.role === 'agent'
+                  ? '科研助手'
+                  : r.role === 'error'
+                    ? '执行提示'
+                    : '任务状态'}
+            </div>
+            <pre>{r.text}</pre>
           </div>
-          <pre>{r.text}</pre>
-        </div>
-      ))}
+        );
+      })}
     </>
   );
 }
@@ -1594,21 +1960,25 @@ function ExecutionEvent({event: e}: {event: Event}) {
               ? '审批已处理'
               : e.type === 'agent-diff'
                 ? 'Agent 文件差异'
-                : e.type === 'agent-error'
-                  ? '执行错误'
-                  : item?.type === 'commandExecution'
-                    ? '命令执行'
-                    : item?.type === 'fileChange'
-                      ? '文件变更'
-                      : item?.type === 'agentMessage'
-                        ? 'Agent 消息'
-                        : item?.type || e.type;
+                : e.type === 'agent-status'
+                  ? '状态说明'
+                  : e.type === 'agent-error'
+                    ? '执行错误'
+                    : item?.type === 'toolCall'
+                      ? `工具调用 · ${toolMeta(item.toolName).label}`
+                      : item?.type === 'commandExecution'
+                        ? '命令执行'
+                        : item?.type === 'fileChange'
+                          ? '文件变更'
+                          : item?.type === 'agentMessage'
+                            ? 'Agent 消息'
+                            : item?.type || e.type;
   return (
     <details className="execution-event">
       <summary>
         <time>{new Date(e.at).toLocaleTimeString()}</time>
         <b>{title}</b>
-        <span>{item?.status || e.phase || e.status || ''}</span>
+        <span>{item?.summary || item?.status || e.phase || e.status || ''}</span>
       </summary>
       {item?.commandActions
         ?.filter((a: any) => a.type === 'read')
@@ -1619,6 +1989,8 @@ function ExecutionEvent({event: e}: {event: Event}) {
         ))}
       {item?.command && <pre>{item.command}</pre>}
       {item?.cwd && <small>工作目录：{item.cwd}</small>}
+      {item?.outputPreview && <pre>{item.outputPreview}</pre>}
+      {item?.diff && <UnifiedDiffView diff={item.diff} />}
       {item?.aggregatedOutput && <pre>{item.aggregatedOutput}</pre>}
       {item?.exitCode !== undefined && item?.exitCode !== null && (
         <small>退出码：{item.exitCode}</small>
