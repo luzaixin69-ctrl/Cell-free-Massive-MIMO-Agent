@@ -1,6 +1,7 @@
 export type InlineNode =
   | {type: 'text'; value: string}
   | {type: 'code'; value: string}
+  | {type: 'math'; content: string; display: boolean}
   | {type: 'strong'; children: InlineNode[]}
   | {type: 'em'; children: InlineNode[]}
   | {type: 'strike'; children: InlineNode[]}
@@ -18,6 +19,7 @@ export type MarkdownBlock =
   | {type: 'heading'; level: 1 | 2 | 3 | 4 | 5 | 6; inlines: InlineNode[]}
   | {type: 'paragraph'; inlines: InlineNode[]}
   | {type: 'code'; lang: string; content: string; closed: boolean}
+  | {type: 'math'; content: string; closed: boolean}
   | {type: 'list'; ordered: boolean; start: number; items: ListItemNode[]}
   | {type: 'table'; headers: InlineNode[][]; alignments: TableAlign[]; rows: InlineNode[][][]}
   | {type: 'blockquote'; blocks: MarkdownBlock[]}
@@ -33,7 +35,115 @@ const BLOCKQUOTE_RE = /^ {0,3}> ?(.*)$/;
 const UL_ITEM_RE = /^( *)([-*+])[ \t]+(.*)$/;
 const OL_ITEM_RE = /^( *)(\d{1,9})[.)][ \t]+(.*)$/;
 const TABLE_SEP_CELL_RE = /^:?-{1,}:?$/;
-const ESCAPABLE_RE = /^[\\`*_{}[\]()#+\-.!~|<>]/;
+const ESCAPABLE_RE = /^[\\`*_{}[\]()#+\-.!~|<>$]/;
+
+function findMathCloseDelim(text: string, from: number, delim: '$$' | '\\)' | '\\]'): number {
+  let j = from;
+  if (delim === '$$') {
+    while (j < text.length) {
+      if (text[j] === '\\') {
+        j += 2;
+        continue;
+      }
+      if (text[j] === '$' && text[j + 1] === '$') {
+        return j;
+      }
+      j++;
+    }
+    return -1;
+  }
+  const closeChar = delim[1];
+  while (j < text.length) {
+    if (text[j] === '\\') {
+      if (text[j + 1] === closeChar) return j;
+      j += 2;
+      continue;
+    }
+    j++;
+  }
+  return -1;
+}
+
+function findInlineDollarMathEnd(text: string, openIdx: number): number {
+  if (text[openIdx] !== '$' || text[openIdx + 1] === '$') return -1;
+  if (openIdx + 1 >= text.length || /\s/.test(text[openIdx + 1])) return -1;
+
+  let j = openIdx + 1;
+  while (j < text.length) {
+    const ch = text[j];
+    if (ch === '\\') {
+      j += 2;
+      continue;
+    }
+    if (ch === '\n') return -1;
+    if (ch === '$') {
+      if (text[j + 1] === '$') return -1;
+      const prev = text[j - 1];
+      const next = text[j + 1];
+      if (j > openIdx + 1 && !/\s/.test(prev) && (!next || !/[0-9]/.test(next))) {
+        return j;
+      }
+      return -1;
+    }
+    j++;
+  }
+  return -1;
+}
+
+function matchBlockMath(
+  lines: string[],
+  startIndex: number,
+): {content: string; closed: boolean; nextIndex: number} | null {
+  const trimmed = lines[startIndex].trim();
+  const isDollar = trimmed.startsWith('$$');
+  const isBracket = !isDollar && trimmed.startsWith('\\[');
+  if (!isDollar && !isBracket) return null;
+
+  const closeDelim: '$$' | '\\]' = isDollar ? '$$' : '\\]';
+  const rest = trimmed.slice(2);
+
+  if (rest.length > 0) {
+    const sameLineClose = findMathCloseDelim(rest, 0, closeDelim);
+    if (sameLineClose !== -1) {
+      const trailing = rest.slice(sameLineClose + 2).trim();
+      if (trailing.length > 0) {
+        // Inline math followed by text on the same line (e.g. "$$a$$ and $$b$$")
+        return null;
+      }
+      return {
+        content: rest.slice(0, sameLineClose).trim(),
+        closed: true,
+        nextIndex: startIndex + 1,
+      };
+    }
+  }
+
+  const mathLines: string[] = [];
+  if (rest.trim().length > 0) mathLines.push(rest);
+
+  let j = startIndex + 1;
+  while (j < lines.length) {
+    const line = lines[j];
+    const closeIdx = findMathCloseDelim(line, 0, closeDelim);
+    if (closeIdx !== -1 && line.slice(closeIdx + 2).trim() === '') {
+      const before = line.slice(0, closeIdx);
+      if (before.trim().length > 0) mathLines.push(before);
+      return {
+        content: mathLines.join('\n').trim(),
+        closed: true,
+        nextIndex: j + 1,
+      };
+    }
+    mathLines.push(line);
+    j++;
+  }
+
+  return {
+    content: mathLines.join('\n').trim(),
+    closed: false,
+    nextIndex: j,
+  };
+}
 
 export function isSafeUrl(raw: string): boolean {
   const cleaned = raw.replace(/[\u0000-\u001F\u007F\s]+/g, '').trim();
@@ -75,10 +185,38 @@ function splitTableRow(line: string): string[] {
 
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
-    if (!inCode && ch === '\\' && i + 1 < s.length && s[i + 1] === '|') {
-      current += '|';
-      i++;
-      continue;
+    if (!inCode && ch === '\\' && i + 1 < s.length) {
+      if (s[i + 1] === '(' || s[i + 1] === '[') {
+        const delim = s[i + 1] === '(' ? '\\)' : '\\]';
+        const closeIdx = findMathCloseDelim(s, i + 2, delim);
+        if (closeIdx !== -1) {
+          current += s.slice(i, closeIdx + 2);
+          i = closeIdx + 1;
+          continue;
+        }
+      }
+      if (s[i + 1] === '|') {
+        current += '|';
+        i++;
+        continue;
+      }
+    }
+    if (!inCode && ch === '$') {
+      if (s[i + 1] === '$') {
+        const closeIdx = findMathCloseDelim(s, i + 2, '$$');
+        if (closeIdx !== -1) {
+          current += s.slice(i, closeIdx + 2);
+          i = closeIdx + 1;
+          continue;
+        }
+      } else {
+        const closeIdx = findInlineDollarMathEnd(s, i);
+        if (closeIdx !== -1) {
+          current += s.slice(i, closeIdx + 1);
+          i = closeIdx;
+          continue;
+        }
+      }
     }
     if (ch === '`') {
       let len = 1;
@@ -153,6 +291,7 @@ function isBlockStarter(lines: string[], index: number): boolean {
   const line = lines[index];
   if (!line.trim()) return true;
   if (matchFenceOpen(line)) return true;
+  if (matchBlockMath(lines, index)) return true;
   if (HEADING_RE.test(line)) return true;
   if (HR_RE.test(line)) return true;
   if (BLOCKQUOTE_RE.test(line)) return true;
@@ -175,8 +314,31 @@ function findMatchingMarker(text: string, from: number, marker: string): number 
   let i = from;
   while (i < text.length) {
     if (text[i] === '\\') {
+      if (text[i + 1] === '(' || text[i + 1] === '[') {
+        const delim = text[i + 1] === '(' ? '\\)' : '\\]';
+        const closeMath = findMathCloseDelim(text, i + 2, delim);
+        if (closeMath !== -1) {
+          i = closeMath + 2;
+          continue;
+        }
+      }
       i += 2;
       continue;
+    }
+    if (text[i] === '$') {
+      if (text[i + 1] === '$') {
+        const closeMath = findMathCloseDelim(text, i + 2, '$$');
+        if (closeMath !== -1) {
+          i = closeMath + 2;
+          continue;
+        }
+      } else {
+        const closeMath = findInlineDollarMathEnd(text, i);
+        if (closeMath !== -1) {
+          i = closeMath + 1;
+          continue;
+        }
+      }
     }
     if (text[i] === '`') {
       let tickLen = 1;
@@ -268,14 +430,28 @@ export function parseInline(text: string, depth = 0): InlineNode[] {
   while (i < text.length) {
     const ch = text[i];
 
-    // Escaped punctuation
+    // LaTeX inline math \(...\) and display-inline \[...\] (checked BEFORE escaped punctuation)
+    if (ch === '\\' && (text[i + 1] === '(' || text[i + 1] === '[')) {
+      const display = text[i + 1] === '[';
+      const closeIdx = findMathCloseDelim(text, i + 2, display ? '\\]' : '\\)');
+      if (closeIdx !== -1) {
+        const content = text.slice(i + 2, closeIdx).trim();
+        if (content.length > 0) {
+          nodes.push({type: 'math', content, display});
+          i = closeIdx + 2;
+          continue;
+        }
+      }
+    }
+
+    // Escaped punctuation (including \$)
     if (ch === '\\' && i + 1 < text.length && ESCAPABLE_RE.test(text[i + 1])) {
       pushText(nodes, text[i + 1]);
       i += 2;
       continue;
     }
 
-    // Inline code span (`...` or ``...``)
+    // Inline code span (`...` or ``...``) — takes priority over math and emphasis
     if (ch === '`') {
       let tickLen = 1;
       while (i + tickLen < text.length && text[i + tickLen] === '`') tickLen++;
@@ -293,6 +469,31 @@ export function parseInline(text: string, depth = 0): InlineNode[] {
       pushText(nodes, text.slice(i, i + tickLen));
       i += tickLen;
       continue;
+    }
+
+    // Inline math $...$ and inline display math $$...$$ (higher priority than * and _)
+    if (ch === '$') {
+      if (text[i + 1] === '$') {
+        const closeIdx = findMathCloseDelim(text, i + 2, '$$');
+        if (closeIdx !== -1) {
+          const content = text.slice(i + 2, closeIdx).trim();
+          if (content.length > 0) {
+            nodes.push({type: 'math', content, display: true});
+            i = closeIdx + 2;
+            continue;
+          }
+        }
+      } else {
+        const closeIdx = findInlineDollarMathEnd(text, i);
+        if (closeIdx !== -1) {
+          const content = text.slice(i + 1, closeIdx).trim();
+          if (content.length > 0) {
+            nodes.push({type: 'math', content, display: false});
+            i = closeIdx + 1;
+            continue;
+          }
+        }
+      }
     }
 
     // Safe link [label](url)
@@ -416,6 +617,18 @@ export function parseMarkdown(source: string, depth = 0): MarkdownBlock[] {
       continue;
     }
 
+    // 1b. Block math ($$...$$ or \[...\], single-line or multi-line)
+    const blockMath = matchBlockMath(lines, i);
+    if (blockMath) {
+      blocks.push({
+        type: 'math',
+        content: blockMath.content,
+        closed: blockMath.closed,
+      });
+      i = blockMath.nextIndex;
+      continue;
+    }
+
     // 2. Heading
     const headingMatch = HEADING_RE.exec(line);
     if (headingMatch) {
@@ -532,6 +745,7 @@ export function parseMarkdown(source: string, depth = 0): MarkdownBlock[] {
           const nextStartsBlock =
             Boolean(nextList) ||
             Boolean(matchFenceOpen(nextLine.trimStart())) ||
+            Boolean(matchBlockMath(lines, i)) ||
             BLOCKQUOTE_RE.test(nextLine.trimStart());
 
           if (collectingNested || nextStartsBlock) {

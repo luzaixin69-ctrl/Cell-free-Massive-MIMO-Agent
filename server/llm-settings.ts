@@ -426,10 +426,11 @@ export class ModelSettingsStore {
     if (looksLikeUrlApiKey(apiKey)) {
       throw Error('API Key 看起来填成了 Base URL，请前往“设置 -> 模型与 API”改为 sk- 开头的密钥。');
     }
+    const wantStream = params.stream !== undefined ? params.stream : !!params.onDelta;
     const headers: Record<string, string> = {'Content-Type': 'application/json'};
+    if (wantStream) headers.Accept = 'text/event-stream';
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
-    const wantStream = params.stream !== undefined ? params.stream : !!params.onDelta;
     const payload: Record<string, unknown> = {
       model: this.state.model,
       messages: params.messages,
@@ -473,8 +474,8 @@ export class ModelSettingsStore {
     const contentType = (resp.headers.get('content-type') || '').toLowerCase();
     const isSse = contentType.includes('text/event-stream');
 
-    if (wantStream && isSse && resp.body) {
-      return parseSseChatCompletionStream(resp.body, params.onDelta);
+    if (wantStream && resp.body) {
+      return parseAutoStreamingResponse(resp.body, isSse, params.onDelta);
     }
 
     const rawText = await resp.text();
@@ -664,36 +665,87 @@ function processSseLine(
   }
 }
 
-async function parseSseChatCompletionStream(
+async function parseAutoStreamingResponse(
   body: ReadableStream<Uint8Array>,
+  declaredSse: boolean,
   onDelta?: (text: string) => void,
 ): Promise<ChatCompletionTurnResult> {
   const reader = body.getReader();
-  const decoder = new TextDecoder();
+  const decoder = new TextDecoder('utf-8');
   let buffer = '';
+  let mode: 'sse' | 'json' | 'detecting' = declaredSse ? 'sse' : 'detecting';
   const state: {content: string; calls: PartialToolCall[]; finishReason?: string} = {
     content: '',
     calls: [],
   };
+
+  const drainSseLines = () => {
+    let idx: number;
+    while ((idx = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, idx).replace(/\r$/, '');
+      buffer = buffer.slice(idx + 1);
+      processSseLine(line, state, onDelta);
+    }
+  };
+
   while (true) {
     const {value, done} = await reader.read();
     if (done) break;
     buffer += decoder.decode(value, {stream: true});
-    let idx: number;
-    while ((idx = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, idx);
-      buffer = buffer.slice(idx + 1);
-      processSseLine(line, state, onDelta);
+
+    if (mode === 'detecting') {
+      const trimmed = buffer.trimStart();
+      if (!trimmed) continue;
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        mode = 'json';
+      } else if (
+        trimmed.startsWith('data:') ||
+        trimmed.startsWith('event:') ||
+        trimmed.startsWith(':')
+      ) {
+        mode = 'sse';
+      } else if (trimmed.length >= 16) {
+        mode = trimmed.includes('data:') ? 'sse' : 'json';
+      }
+    }
+
+    if (mode === 'sse') {
+      drainSseLines();
     }
   }
-  if (buffer.trim()) {
-    processSseLine(buffer, state, onDelta);
+
+  buffer += decoder.decode();
+
+  if (mode === 'detecting') {
+    const trimmed = buffer.trimStart();
+    mode = trimmed.startsWith('data:') || trimmed.startsWith('event:') || trimmed.startsWith(':')
+      ? 'sse'
+      : 'json';
   }
-  return {
-    content: state.content,
-    toolCalls: finalizeToolCalls(state.calls),
-    finishReason: state.finishReason,
-  };
+
+  if (mode === 'sse') {
+    drainSseLines();
+    if (buffer.trim()) {
+      processSseLine(buffer.replace(/\r$/, ''), state, onDelta);
+    }
+    return {
+      content: state.content,
+      toolCalls: finalizeToolCalls(state.calls),
+      finishReason: state.finishReason,
+    };
+  }
+
+  if (buffer.trimStart().startsWith('data:')) {
+    return parseSseChatCompletionText(buffer, onDelta);
+  }
+
+  let data: any;
+  try {
+    data = JSON.parse(buffer);
+  } catch {
+    throw Error(`API 返回了非 JSON 响应：${buffer.slice(0, 200)}`);
+  }
+  return extractNonStreamingCompletion(data, onDelta);
 }
 
 function parseSseChatCompletionText(

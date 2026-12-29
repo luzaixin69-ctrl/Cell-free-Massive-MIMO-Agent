@@ -214,10 +214,15 @@ export class CodexCodingAgent implements CodingAgentAdapter {
   ) {
     const file = join(files.data, 'sessions.json');
     this.sessions = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : [];
+    let maxPersistedId = 0;
     for (const s of this.sessions) {
       s.status = 'idle';
       delete s.turnId;
+      for (const ev of s.events || []) {
+        if (typeof ev.id === 'number' && ev.id > maxPersistedId) maxPersistedId = ev.id;
+      }
     }
+    this.hub.seedSequence(maxPersistedId);
     transport.subscribe((m) => this.receive(m));
   }
 
@@ -227,6 +232,28 @@ export class CodexCodingAgent implements CodingAgentAdapter {
 
   private event(s: AgentSession, event: Record<string, unknown> & {type: string}) {
     const e = this.hub.emit({...event, projectId: s.projectId, sessionId: s.id});
+    if (e.type === 'agent-delta' && typeof e.itemId === 'string' && typeof e.text === 'string') {
+      const last = s.events[s.events.length - 1];
+      if (last && last.type === 'agent-delta' && last.itemId === e.itemId) {
+        last.text = String(last.text || '') + e.text;
+        last.id = e.id;
+        last.at = e.at;
+        return;
+      }
+    }
+    if (
+      e.type === 'agent-item' &&
+      e.phase === 'completed' &&
+      (e.item as any)?.type === 'agentMessage' &&
+      typeof (e.item as any)?.id === 'string'
+    ) {
+      const targetId = (e.item as any).id;
+      for (let i = s.events.length - 1; i >= 0; i--) {
+        if (s.events[i].type === 'agent-delta' && s.events[i].itemId === targetId) {
+          s.events.splice(i, 1);
+        }
+      }
+    }
     s.events.push(e);
     if (s.events.length > 1500) s.events.splice(0, s.events.length - 1500);
     if (event.type !== 'agent-delta' && event.type !== 'command-output') this.save();

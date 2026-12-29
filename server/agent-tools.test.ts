@@ -575,3 +575,150 @@ test('non-streaming JSON tool_calls, run_command approval, cancel during pending
     f.cleanup();
   }
 });
+
+test('live SSE streaming delivers incremental chunks with anti-buffering headers and monotonic IDs across restarts', async () => {
+  const f = makeTempFixture('sse-stream-');
+  const mock = await startMockOpenAiServer((_body, _req, res) => {
+    // Deliberately omit text/event-stream Content-Type (mimicking some LiteLLM/proxy setups)
+    // and split multi-byte UTF-8 Chinese characters across TCP chunks to verify incremental decoding.
+    res.writeHead(200, {'Content-Type': 'text/plain; charset=utf-8'});
+    const frames = [
+      'data: ' + JSON.stringify({choices: [{delta: {content: '第一段：信道估计 '}}]}) + '\n\n',
+      'data: ' + JSON.stringify({choices: [{delta: {content: '$\\hat{\\mathbf{h}}_{kl}$ '}}]}) + '\n\n',
+      'data: ' + JSON.stringify({choices: [{delta: {content: '推导完成。'}, finish_reason: 'stop'}]}) + '\n\n',
+      'data: [DONE]\n\n',
+    ];
+    let idx = 0;
+    const sendNext = () => {
+      if (idx >= frames.length) {
+        res.end();
+        return;
+      }
+      const buf = Buffer.from(frames[idx++], 'utf8');
+      // Split first frame right in the middle of a multi-byte UTF-8 character
+      if (idx === 1 && buf.length > 10) {
+        const splitAt = buf.indexOf(0xe7) + 1;
+        res.write(buf.subarray(0, splitAt));
+        setTimeout(() => {
+          res.write(buf.subarray(splitAt));
+          setTimeout(sendNext, 80);
+        }, 30);
+      } else {
+        res.write(buf);
+        setTimeout(sendNext, 80);
+      }
+    };
+    sendNext();
+  });
+
+  const settings = new ModelSettingsStore(f.stateDir, () => undefined);
+  settings.update({
+    mode: 'openai-compatible',
+    presetId: 'custom',
+    baseUrl: mock.baseUrl,
+    apiKey: 'sk-stream-test',
+    model: 'mock-stream-model',
+  });
+
+  // Pre-seed a persisted session with legacy IDs (simulating server restart)
+  const ideDataDir = join(f.stateDir, 'ide');
+  mkdirSync(ideDataDir, {recursive: true});
+  const ide1 = createIde(ideDataDir, f.projectRoot, undefined, settings);
+  const proj = ide1.files.add(f.projectRoot);
+  const seeded = ide1.agent.create(proj.id, 'read-only');
+  seeded.events.push({
+    id: 999999999999999,
+    at: new Date().toISOString(),
+    type: 'user-message',
+    projectId: proj.id,
+    sessionId: seeded.id,
+    text: 'legacy turn',
+  });
+  writeFileSync(join(ideDataDir, 'sessions.json'), JSON.stringify(ide1.agent.sessions));
+  ide1.close();
+
+  // Restart a fresh IDE instance reading the persisted session
+  const ide2 = createIde(ideDataDir, f.projectRoot, undefined, settings);
+  const app = express();
+  app.use(express.json());
+  app.use('/api/ide', ide2.router);
+  const httpServer = await new Promise<ReturnType<typeof app.listen>>((res) => {
+    const s = app.listen(0, '127.0.0.1', () => res(s));
+  });
+  const port = (httpServer.address() as AddressInfo).port;
+  const base = `http://127.0.0.1:${port}/api/ide`;
+
+  const sseAbort = new AbortController();
+  const receivedEvents: {id: number; type: string; text?: string; at: number}[] = [];
+
+  try {
+    const sseResp = await fetch(`${base}/events?projectId=${proj.id}`, {
+      signal: sseAbort.signal,
+    });
+    assert.equal(sseResp.status, 200);
+    assert.match(sseResp.headers.get('content-type') || '', /text\/event-stream/);
+    assert.equal(sseResp.headers.get('cache-control'), 'no-cache, no-transform');
+    assert.equal(sseResp.headers.get('x-accel-buffering'), 'no');
+
+    // Start reading SSE stream in background
+    const sseReaderDone = (async () => {
+      const reader = sseResp.body!.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      try {
+        while (true) {
+          const {value, done} = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, {stream: true});
+          let nl: number;
+          while ((nl = buf.indexOf('\n')) >= 0) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (line.startsWith('data:')) {
+              const ev = JSON.parse(line.slice(5).trim());
+              receivedEvents.push({id: ev.id, type: ev.type, text: ev.text, at: Date.now()});
+            }
+          }
+        }
+      } catch {
+        // aborted on cleanup
+      }
+    })();
+
+    // Trigger live streaming turn on the restarted persisted session
+    const runRes = await fetch(`${base}/sessions/${seeded.id}/run`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({text: '流式测试'}),
+    });
+    assert.equal(runRes.status, 200);
+
+    // Wait for completion over live SSE (without refreshing)
+    await waitFor(() => receivedEvents.some((e) => e.type === 'turn-completed'), 6000);
+
+    const deltas = receivedEvents.filter((e) => e.type === 'agent-delta');
+    assert.ok(deltas.length >= 3, `Expected >=3 incremental agent-delta events, got ${deltas.length}`);
+    assert.equal(deltas.map((d) => d.text).join(''), '第一段：信道估计 $\\hat{\\mathbf{h}}_{kl}$ 推导完成。');
+
+    // Verify incremental delivery timing (first delta arrived meaningfully before turn-completed)
+    const completedEv = receivedEvents.find((e) => e.type === 'turn-completed')!;
+    assert.ok(
+      completedEv.at - deltas[0].at >= 80,
+      `Expected incremental streaming gap >= 80ms, got ${completedEv.at - deltas[0].at}ms`,
+    );
+
+    // Verify every new event ID is strictly greater than persisted legacy ID 999999999999999
+    for (const ev of receivedEvents) {
+      assert.ok(ev.id > 999999999999999, `Expected monotonic ID > 999999999999999, got ${ev.id}`);
+    }
+
+    sseAbort.abort();
+    await sseReaderDone;
+  } finally {
+    sseAbort.abort();
+    ide2.close();
+    await new Promise<void>((res) => httpServer.close(() => res()));
+    await mock.close();
+    f.cleanup();
+  }
+});

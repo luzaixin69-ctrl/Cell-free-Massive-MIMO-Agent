@@ -1,6 +1,54 @@
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {Check, Copy} from 'lucide-react';
+import katex from 'katex';
+import 'katex/dist/katex.min.css';
 import {parseMarkdown, type InlineNode, type MarkdownBlock} from './markdown';
+
+const MathFormula = React.memo(function MathFormula({
+  content,
+  display,
+  closed = true,
+}: {
+  content: string;
+  display: boolean;
+  closed?: boolean;
+}) {
+  const html = useMemo(() => {
+    if (!content || (display && !closed)) return '';
+    return katex.renderToString(content, {
+      displayMode: display,
+      throwOnError: false,
+      strict: 'ignore',
+      trust: false,
+    });
+  }, [content, display, closed]);
+
+  if (!content) return null;
+
+  if (display && !closed) {
+    return (
+      <div className="md-math-block is-streaming">
+        <pre className="md-math-streaming">{content}</pre>
+      </div>
+    );
+  }
+
+  if (display) {
+    return (
+      <div
+        className="md-math-block"
+        dangerouslySetInnerHTML={{__html: html}}
+      />
+    );
+  }
+
+  return (
+    <span
+      className="md-math-inline"
+      dangerouslySetInnerHTML={{__html: html}}
+    />
+  );
+});
 
 async function copyTextToClipboard(text: string): Promise<boolean> {
   try {
@@ -87,6 +135,8 @@ function renderInlines(nodes: InlineNode[], keyPrefix: string): React.ReactNode[
             {node.value}
           </code>
         );
+      case 'math':
+        return <MathFormula key={key} content={node.content} display={node.display} />;
       case 'strong':
         return <strong key={key}>{renderInlines(node.children, key)}</strong>;
       case 'em':
@@ -125,6 +175,8 @@ function renderBlocks(blocks: MarkdownBlock[], keyPrefix: string): React.ReactNo
         return (
           <CodeBlock key={key} lang={block.lang} content={block.content} closed={block.closed} />
         );
+      case 'math':
+        return <MathFormula key={key} content={block.content} display closed={block.closed} />;
       case 'hr':
         return <hr className="md-hr" key={key} />;
       case 'blockquote':
@@ -194,7 +246,9 @@ function renderBlocks(blocks: MarkdownBlock[], keyPrefix: string): React.ReactNo
   });
 }
 
-export default function MarkdownMessage({text}: {text: string}) {
+const MarkdownMessage = React.memo(function MarkdownMessage({text}: {text: string}) {
   const blocks = useMemo(() => parseMarkdown(text), [text]);
   return <div className="md-content">{renderBlocks(blocks, 'b')}</div>;
-}
+});
+
+export default MarkdownMessage;

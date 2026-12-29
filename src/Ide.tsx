@@ -1,4 +1,4 @@
-import {useEffect, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -6,6 +6,7 @@ import {
   BookOpen,
   CheckCircle2,
   ChevronDown,
+  ChevronRight,
   FileCode2,
   FileSearch,
   FileText,
@@ -125,7 +126,9 @@ export default function Ide() {
   );
   const [connection, setConnection] = useState('本地服务');
   const [terminalConfirm, setTerminalConfirm] = useState(false);
+  const convRef = useRef<HTMLDivElement>(null);
   const chatEnd = useRef<HTMLDivElement>(null);
+  const stickToBottomRef = useRef(true);
   const tabsRef = useRef<FileTab[]>([]);
   const expandedRef = useRef<Set<string>>(new Set());
   const composingRef = useRef(false);
@@ -259,8 +262,115 @@ export default function Ide() {
       setTerminalId(terminal.at(-1)?.id || '');
     }, true);
     const source = new EventSource('/api/ide/events?projectId=' + projectId);
-    source.onopen = () => setConnection('已连接');
-    source.onerror = () => setConnection('正在重连');
+    let hadDisconnect = false;
+    let disposed = false;
+
+    type BufferedDelta = {
+      sessionId: string;
+      itemId: string;
+      text: string;
+      id: number;
+      at: string;
+      projectId: string;
+    };
+    const pendingDeltas = new Map<string, BufferedDelta>();
+    let rafId: number | null = null;
+    let fallbackTimer: number | null = null;
+
+    const cancelScheduledFlush = () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (fallbackTimer !== null) {
+        window.clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+    };
+
+    const flushPendingDeltas = () => {
+      cancelScheduledFlush();
+      if (pendingDeltas.size === 0 || disposed) return;
+      const batch = [...pendingDeltas.values()];
+      pendingDeltas.clear();
+      setSessions((current) => {
+        let changed = false;
+        const next = current.map((s) => {
+          const mine = batch.filter((d) => d.sessionId === s.id);
+          if (mine.length === 0) return s;
+          changed = true;
+          const nextEvents = [...s.events];
+          for (const d of mine) {
+            const last = nextEvents[nextEvents.length - 1];
+            if (last && last.type === 'agent-delta' && last.itemId === d.itemId) {
+              nextEvents[nextEvents.length - 1] = {
+                ...last,
+                id: d.id,
+                at: d.at,
+                text: String(last.text || '') + d.text,
+              };
+            } else {
+              nextEvents.push({
+                id: d.id,
+                at: d.at,
+                type: 'agent-delta',
+                projectId: d.projectId,
+                sessionId: d.sessionId,
+                itemId: d.itemId,
+                text: d.text,
+              });
+            }
+          }
+          return {
+            ...s,
+            status: s.status === 'idle' ? 'running' : s.status,
+            events: nextEvents.length > 1500 ? nextEvents.slice(-1500) : nextEvents,
+          };
+        });
+        return changed ? next : current;
+      });
+    };
+
+    const scheduleDeltaFlush = () => {
+      if (rafId !== null || fallbackTimer !== null) return;
+      if (typeof window.requestAnimationFrame === 'function') {
+        rafId = window.requestAnimationFrame(flushPendingDeltas);
+      }
+      // Guard against Chromium throttling rAF to 1Hz in unfocused/occluded panes
+      fallbackTimer = window.setTimeout(flushPendingDeltas, 40);
+    };
+
+    const resyncSessions = async () => {
+      if (disposed) return;
+      try {
+        const list = (await ide('/sessions?projectId=' + projectId)) as Session[];
+        if (disposed) return;
+        flushPendingDeltas();
+        setSessions(list);
+      } catch {
+        // ignore transient reconnect sync failure
+      }
+    };
+
+    source.onopen = () => {
+      setConnection('已连接');
+      if (hadDisconnect) {
+        hadDisconnect = false;
+        void resyncSessions();
+      }
+    };
+    source.onerror = () => {
+      hadDisconnect = true;
+      setConnection('正在重连');
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && hadDisconnect) {
+        void resyncSessions();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
     source.onmessage = (e) => {
       const event = JSON.parse(e.data) as Event;
       if (event.type === 'file-saved') {
@@ -275,14 +385,59 @@ export default function Ide() {
       if (event.type === 'workspace-refresh') {
         void refreshFileTree(projectId);
       }
-      if (event.sessionId)
+      if (event.sessionId) {
+        if (event.type === 'agent-delta' && typeof event.itemId === 'string' && typeof event.text === 'string') {
+          const key = `${event.sessionId}::${event.itemId}`;
+          const prev = pendingDeltas.get(key);
+          if (prev) {
+            prev.text += event.text;
+            prev.id = event.id;
+            prev.at = event.at;
+          } else {
+            pendingDeltas.set(key, {
+              sessionId: event.sessionId,
+              itemId: event.itemId,
+              text: event.text,
+              id: event.id,
+              at: event.at,
+              projectId: event.projectId,
+            });
+          }
+          scheduleDeltaFlush();
+          return;
+        }
+
+        // Flush any buffered deltas before applying structural/completion events to preserve ordering
+        flushPendingDeltas();
+
         setSessions((current) =>
           current.map((s) => {
-            if (s.id !== event.sessionId || s.events.some((x) => x.id === event.id)) return s;
+            if (s.id !== event.sessionId) return s;
+            if (
+              s.events.some(
+                (x) => x.id === event.id && x.type === event.type && x.at === event.at,
+              )
+            ) {
+              return s;
+            }
             let status = s.status;
             if (event.type === 'turn-started' || event.type === 'user-message') status = 'running';
             if (event.type === 'turn-completed' || event.type === 'agent-error') status = 'idle';
             if (event.type === 'turn-canceling') status = 'canceling';
+
+            let nextEvents = s.events;
+            if (
+              event.type === 'agent-item' &&
+              event.phase === 'completed' &&
+              event.item?.type === 'agentMessage' &&
+              typeof event.item?.id === 'string'
+            ) {
+              const completedId = event.item.id;
+              nextEvents = s.events.filter(
+                (x) => !(x.type === 'agent-delta' && x.itemId === completedId),
+              );
+            }
+            const mergedEvents = [...nextEvents, event];
             return {
               ...s,
               status,
@@ -292,7 +447,7 @@ export default function Ide() {
                   : s.permission,
               actualPermission:
                 event.type === 'session-permission' ? event.actualPermission : s.actualPermission,
-              events: [...s.events, event].slice(-1500),
+              events: mergedEvents.length > 1500 ? mergedEvents.slice(-1500) : mergedEvents,
               title:
                 event.type === 'user-message' && s.title === '新会话'
                   ? event.text.slice(0, 32)
@@ -300,6 +455,7 @@ export default function Ide() {
             };
           }),
         );
+      }
       if (event.type.startsWith('terminal-'))
         setJobs((current) => {
           const found = current.find((j) => j.id === event.jobId);
@@ -329,20 +485,34 @@ export default function Ide() {
           );
         });
     };
-    return () => source.close();
+    return () => {
+      disposed = true;
+      cancelScheduledFlush();
+      pendingDeltas.clear();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      source.close();
+    };
   }, [projectId]);
 
+  const lastEventSig = session?.events.length
+    ? `${session.events.length}:${session.events[session.events.length - 1]?.id}:${String(
+        session.events[session.events.length - 1]?.text || '',
+      ).length}`
+    : '';
+
   useEffect(() => {
-    if (
-      session?.events.some((e) =>
-        ['user-message', 'agent-delta', 'agent-item', 'agent-status', 'agent-error', 'approval'].includes(
-          e.type,
-        ),
-      )
-    ) {
+    stickToBottomRef.current = true;
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (!lastEventSig || !stickToBottomRef.current) return;
+    const el = convRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    } else {
       chatEnd.current?.scrollIntoView({block: 'end'});
     }
-  }, [session?.events.length]);
+  }, [lastEventSig]);
 
   useEffect(() => {
     const media = window.matchMedia('(max-width:760px)');
@@ -437,10 +607,11 @@ export default function Ide() {
     setReturnTab(null);
   };
 
+  const openFileRef = useRef<(path: string, line?: number, fromTab?: Exclude<ResearchTab, 'editor'>) => Promise<void>>(async () => {});
   const openFile = (path: string, line?: number, fromTab?: Exclude<ResearchTab, 'editor'>) =>
     work(async () => {
       const normalized = path.replaceAll('\\', '/').replace(/^\.\//, '');
-      if (tabs.some((t) => t.path === normalized)) {
+      if (tabsRef.current.some((t) => t.path === normalized)) {
         setActivePath(normalized);
         setDrawerTab('editor');
         setDrawerOpen(true);
@@ -461,6 +632,10 @@ export default function Ide() {
       if (window.innerWidth < 1100) setSidebarOpen(false);
       setPreview(undefined);
     });
+  openFileRef.current = openFile;
+  const handleConversationOpenFile = useCallback((filePath: string, line?: number) => {
+    void openFileRef.current(filePath, line);
+  }, []);
 
   const toggle = (entry: Entry) =>
     work(async () => {
@@ -544,12 +719,13 @@ export default function Ide() {
       return Promise.resolve();
     }
     sendingRef.current = true;
+    stickToBottomRef.current = true;
     return work(async () => {
       try {
         let id = sessionId;
         if (!id) {
           const s = await ide('/sessions', {projectId, permission});
-          setSessions((list) => [...list, s]);
+          setSessions((list) => (list.some((x) => x.id === s.id) ? list : [...list, s]));
           setSessionId(s.id);
           id = s.id;
         }
@@ -907,7 +1083,16 @@ export default function Ide() {
                 )}
               </div>
 
-              <div className="agent-conversation">
+              <div
+                className="agent-conversation"
+                ref={convRef}
+                onScroll={() => {
+                  const el = convRef.current;
+                  if (!el) return;
+                  const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+                  stickToBottomRef.current = distanceFromBottom < 80;
+                }}
+              >
                 {!model.loggedIn && (
                   <div className="connection-banner">
                     <span className="connection-dot" />
@@ -925,10 +1110,20 @@ export default function Ide() {
                     e.type,
                   ),
                 ) ? (
-                  <Conversation
-                    events={session.events}
-                    onOpenFile={(filePath, line) => void openFile(filePath, line)}
-                  />
+                  <div className="conversation-column">
+                    <Conversation
+                      events={session.events}
+                      onOpenFile={handleConversationOpenFile}
+                    />
+                    {running && approvals.length === 0 && (
+                      <div className="conversation-running-bar" role="status">
+                        <Loader2 size={13} className="spin" />
+                        <span>
+                          {session?.status === 'canceling' ? '正在取消任务…' : '科研助手思考与执行中…'}
+                        </span>
+                      </div>
+                    )}
+                  </div>
                 ) : (
                   <div className="agent-empty">
                     <div className="welcome-mark">
@@ -1824,165 +2019,323 @@ type TimelineRow =
   | {kind: 'chat'; id: string; role: 'user' | 'agent' | 'error' | 'status' | 'notice'; text: string}
   | {kind: 'tool'; id: string; item: any};
 
-function Conversation({
+type ToolStepEntry = {id: string; item: any};
+type GroupedTimelineRow =
+  | {kind: 'chat'; id: string; role: 'user' | 'agent' | 'error' | 'status' | 'notice'; text: string}
+  | {kind: 'tool-group'; id: string; steps: ToolStepEntry[]};
+
+function resolveToolInfo(item: any) {
+  const isToolCall = item.type === 'toolCall';
+  const toolName = isToolCall
+    ? item.toolName
+    : item.type === 'commandExecution'
+      ? 'run_command'
+      : 'edit_file';
+  const {label, Icon} = toolMeta(toolName);
+  const status = item.status || 'completed';
+  const primaryText = item.summary || item.argsSummary || item.command || item.path || '';
+  const diffText =
+    item.diff ||
+    (Array.isArray(item.changes) && item.changes[0]?.diff ? item.changes[0].diff : '');
+  const previewText = item.outputPreview || item.aggregatedOutput || '';
+  return {toolName, label, Icon, status, primaryText, diffText, previewText};
+}
+
+function ToolStepRow({
+  step,
+  onOpenFile,
+  insideGroup,
+}: {
+  step: ToolStepEntry;
+  onOpenFile?: (path: string, line?: number) => void;
+  insideGroup: boolean;
+}) {
+  const {item} = step;
+  const {toolName, label, Icon, status, primaryText, diffText, previewText} = resolveToolInfo(item);
+  const hasDetail = Boolean(diffText || previewText);
+  const [expanded, setExpanded] = useState(() => Boolean(diffText && status === 'completed'));
+
+  const canOpenFile =
+    onOpenFile &&
+    item.path &&
+    ['read_file', 'edit_file', 'write_file'].includes(toolName) &&
+    status !== 'error';
+
+  return (
+    <div
+      className={`tool-step-row status-${status}${insideGroup ? ' in-group' : ' standalone'}${expanded ? ' is-open' : ''}`}
+    >
+      <div
+        className={`tool-step-bar${hasDetail ? ' is-expandable' : ''}`}
+        role={hasDetail ? 'button' : undefined}
+        tabIndex={hasDetail ? 0 : undefined}
+        aria-expanded={hasDetail ? expanded : undefined}
+        onClick={() => {
+          if (hasDetail) setExpanded((v) => !v);
+        }}
+        onKeyDown={(e) => {
+          if (hasDetail && (e.key === 'Enter' || e.key === ' ')) {
+            e.preventDefault();
+            setExpanded((v) => !v);
+          }
+        }}
+      >
+        <span className="tool-step-chevron" aria-hidden="true">
+          {hasDetail ? (
+            expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />
+          ) : (
+            <span className="tool-step-dot" />
+          )}
+        </span>
+        <span className="tool-step-icon">
+          {status === 'inProgress' ? <Loader2 size={13} className="spin" /> : <Icon size={13} />}
+        </span>
+        <span className="tool-step-label">{label}</span>
+        {primaryText && (
+          <span className="tool-step-summary" title={primaryText}>
+            {primaryText}
+          </span>
+        )}
+        {item.addedLines !== undefined && item.removedLines !== undefined && (
+          <span className="diff-stat-pill">
+            <em className="stat-add">+{item.addedLines}</em>
+            <em className="stat-del">-{item.removedLines}</em>
+          </span>
+        )}
+        {canOpenFile && (
+          <button
+            type="button"
+            className="tool-open-file-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenFile(item.path, item.startLine);
+            }}
+            title={`在编辑器打开 ${item.path}`}
+          >
+            打开文件
+          </button>
+        )}
+        <span className={`tool-step-status status-${status}`}>{toolStatusLabel(status)}</span>
+      </div>
+
+      {hasDetail && expanded && (
+        <div className="tool-step-detail-body">
+          {diffText ? (
+            <UnifiedDiffView diff={diffText} />
+          ) : (
+            <pre className="tool-step-output">{previewText}</pre>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const ToolTraceGroup = React.memo(function ToolTraceGroup({
+  steps,
+  onOpenFile,
+}: {
+  steps: ToolStepEntry[];
+  onOpenFile?: (path: string, line?: number) => void;
+}) {
+  if (steps.length === 1) {
+    return <ToolStepRow step={steps[0]} onOpenFile={onOpenFile} insideGroup={false} />;
+  }
+
+  const infos = steps.map((s) => resolveToolInfo(s.item));
+  const hasInProgress = infos.some((x) => x.status === 'inProgress');
+  const hasIssue = infos.some((x) =>
+    ['error', 'blocked', 'declined', 'canceled'].includes(x.status),
+  );
+  const hasDiff = infos.some((x) => Boolean(x.diffText));
+  const defaultOpen = hasInProgress || hasIssue || hasDiff;
+  const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const open = userOpen ?? defaultOpen;
+
+  const counts = new Map<string, number>();
+  for (const info of infos) {
+    counts.set(info.label, (counts.get(info.label) || 0) + 1);
+  }
+  const breakdown = [...counts.entries()]
+    .map(([name, count]) => (count > 1 ? `${name} ×${count}` : name))
+    .join(' · ');
+
+  const groupStatus = hasInProgress
+    ? 'inProgress'
+    : infos.some((x) => x.status === 'error')
+      ? 'error'
+      : hasIssue
+        ? 'blocked'
+        : 'completed';
+
+  return (
+    <div className={`tool-trace-group status-${groupStatus}${open ? ' is-open' : ''}`}>
+      <button
+        type="button"
+        className="tool-trace-header"
+        aria-expanded={open}
+        onClick={() => setUserOpen(!open)}
+      >
+        <span className="tool-step-chevron" aria-hidden="true">
+          {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+        </span>
+        <span className="tool-step-icon">
+          {hasInProgress ? <Loader2 size={13} className="spin" /> : <Wrench size={13} />}
+        </span>
+        <span className="tool-trace-title">
+          {hasInProgress
+            ? `正在执行工具调用（${steps.length} 步）…`
+            : `已执行 ${steps.length} 步工具调用`}
+        </span>
+        <span className="tool-trace-breakdown" title={breakdown}>
+          {breakdown}
+        </span>
+        <span className={`tool-step-status status-${groupStatus}`}>
+          {hasInProgress ? '执行中…' : hasIssue ? '有提醒' : '已完成'}
+        </span>
+      </button>
+      {open && (
+        <div className="tool-trace-list">
+          {steps.map((step) => (
+            <ToolStepRow key={step.id} step={step} onOpenFile={onOpenFile} insideGroup />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+});
+
+const ChatMessageRow = React.memo(function ChatMessageRow({
+  role,
+  text,
+}: {
+  role: 'user' | 'agent' | 'error' | 'status' | 'notice';
+  text: string;
+}) {
+  if (role === 'notice') {
+    return (
+      <div className="chat-message notice">
+        <AlertTriangle size={15} />
+        <span>{text}</span>
+      </div>
+    );
+  }
+
+  if (role === 'status') {
+    return (
+      <div className="chat-status-inline">
+        <span>{text}</span>
+      </div>
+    );
+  }
+
+  return (
+    <div className={'chat-message ' + role}>
+      <div className="chat-role">
+        {role === 'user' ? '你' : role === 'agent' ? '科研助手' : '执行提示'}
+      </div>
+      {role === 'agent' ? (
+        <MarkdownMessage text={text} />
+      ) : (
+        <pre className="chat-plain">{text}</pre>
+      )}
+    </div>
+  );
+});
+
+const Conversation = React.memo(function Conversation({
   events,
   onOpenFile,
 }: {
   events: Event[];
   onOpenFile?: (path: string, line?: number) => void;
 }) {
-  const rows: TimelineRow[] = [];
-  for (const e of events) {
-    if (e.type === 'user-message') {
-      rows.push({kind: 'chat', id: String(e.id), role: 'user', text: e.text});
-    } else if (e.type === 'agent-delta') {
-      let r = rows.find((x) => x.kind === 'chat' && x.id === e.itemId);
-      if (!r || r.kind !== 'chat') {
-        r = {kind: 'chat', id: e.itemId, role: 'agent', text: ''};
-        rows.push(r);
+  const grouped = useMemo(() => {
+    const rows: TimelineRow[] = [];
+    const chatById = new Map<string, Extract<TimelineRow, {kind: 'chat'}>>();
+    const toolById = new Map<string, Extract<TimelineRow, {kind: 'tool'}>>();
+
+    for (const e of events) {
+      if (e.type === 'user-message') {
+        rows.push({kind: 'chat', id: `u-${e.id}`, role: 'user', text: e.text});
+      } else if (e.type === 'agent-delta') {
+        let r = chatById.get(e.itemId);
+        if (!r) {
+          r = {kind: 'chat', id: e.itemId, role: 'agent', text: ''};
+          chatById.set(e.itemId, r);
+          rows.push(r);
+        }
+        r.text += e.text;
+      } else if (e.type === 'agent-item' && e.item?.type === 'agentMessage' && e.phase === 'completed') {
+        const r = chatById.get(e.item.id);
+        if (r) {
+          r.text = e.item.text;
+        } else {
+          const next: Extract<TimelineRow, {kind: 'chat'}> = {
+            kind: 'chat',
+            id: e.item.id,
+            role: 'agent',
+            text: e.item.text,
+          };
+          chatById.set(e.item.id, next);
+          rows.push(next);
+        }
+      } else if (
+        e.type === 'agent-item' &&
+        (e.item?.type === 'toolCall' ||
+          e.item?.type === 'commandExecution' ||
+          e.item?.type === 'fileChange')
+      ) {
+        const itemId = e.item.id || String(e.id);
+        const existing = toolById.get(itemId);
+        if (existing) {
+          existing.item = {...existing.item, ...e.item};
+        } else {
+          const next: Extract<TimelineRow, {kind: 'tool'}> = {kind: 'tool', id: itemId, item: e.item};
+          toolById.set(itemId, next);
+          rows.push(next);
+        }
+      } else if (e.type === 'agent-status' && e.message) {
+        rows.push({kind: 'chat', id: `n-${e.id}`, role: 'notice', text: e.message});
+      } else if (e.type === 'agent-error' || e.type === 'unsupported-request') {
+        rows.push({kind: 'chat', id: `e-${e.id}`, role: 'error', text: e.message});
+      } else if (e.type === 'turn-completed' && e.status && e.status !== 'completed') {
+        rows.push({
+          kind: 'chat',
+          id: `s-${e.id}`,
+          role: 'status',
+          text: e.status === 'interrupted' ? '任务已取消' : '任务结束：' + e.status,
+        });
       }
-      r.text += e.text;
-    } else if (e.type === 'agent-item' && e.item?.type === 'agentMessage' && e.phase === 'completed') {
-      const r = rows.find((x) => x.kind === 'chat' && x.id === e.item.id);
-      if (r && r.kind === 'chat') r.text = e.item.text;
-      else rows.push({kind: 'chat', id: e.item.id, role: 'agent', text: e.item.text});
-    } else if (
-      e.type === 'agent-item' &&
-      (e.item?.type === 'toolCall' ||
-        e.item?.type === 'commandExecution' ||
-        e.item?.type === 'fileChange')
-    ) {
-      const itemId = e.item.id || String(e.id);
-      const existing = rows.find((x) => x.kind === 'tool' && x.id === itemId);
-      if (existing && existing.kind === 'tool') {
-        existing.item = {...existing.item, ...e.item};
-      } else {
-        rows.push({kind: 'tool', id: itemId, item: e.item});
-      }
-    } else if (e.type === 'agent-status' && e.message) {
-      rows.push({kind: 'chat', id: String(e.id), role: 'notice', text: e.message});
-    } else if (e.type === 'agent-error' || e.type === 'unsupported-request') {
-      rows.push({kind: 'chat', id: String(e.id), role: 'error', text: e.message});
-    } else if (e.type === 'turn-completed') {
-      rows.push({
-        kind: 'chat',
-        id: String(e.id),
-        role: 'status',
-        text:
-          e.status === 'completed'
-            ? '任务已完成'
-            : e.status === 'interrupted'
-              ? '任务已取消'
-              : '任务结束：' + e.status,
-      });
     }
-  }
+
+    const result: GroupedTimelineRow[] = [];
+    for (const r of rows) {
+      if (r.kind === 'tool') {
+        const prev = result[result.length - 1];
+        if (prev && prev.kind === 'tool-group') {
+          prev.steps.push({id: r.id, item: r.item});
+        } else {
+          result.push({kind: 'tool-group', id: `tg-${r.id}`, steps: [{id: r.id, item: r.item}]});
+        }
+      } else {
+        result.push(r);
+      }
+    }
+    return result;
+  }, [events]);
 
   return (
     <>
-      {rows.map((r) => {
-        if (r.kind === 'tool') {
-          const item = r.item;
-          const isToolCall = item.type === 'toolCall';
-          const toolName = isToolCall
-            ? item.toolName
-            : item.type === 'commandExecution'
-              ? 'run_command'
-              : 'edit_file';
-          const {label, Icon} = toolMeta(toolName);
-          const status = item.status || 'completed';
-          const primaryText =
-            item.summary || item.argsSummary || item.command || item.path || '';
-          const diffText =
-            item.diff ||
-            (Array.isArray(item.changes) && item.changes[0]?.diff ? item.changes[0].diff : '');
-          const previewText = item.outputPreview || item.aggregatedOutput || '';
-          const canOpenFile =
-            onOpenFile &&
-            item.path &&
-            ['read_file', 'edit_file', 'write_file'].includes(toolName) &&
-            status !== 'error';
-
-          return (
-            <div className={`tool-step-card status-${status}`} key={r.id}>
-              <div className="tool-step-head">
-                <span className="tool-step-icon">
-                  {status === 'inProgress' ? (
-                    <Loader2 size={14} className="spin" />
-                  ) : (
-                    <Icon size={14} />
-                  )}
-                </span>
-                <strong className="tool-step-label">{label}</strong>
-                <span className="tool-step-summary" title={primaryText}>
-                  {primaryText}
-                </span>
-                {item.addedLines !== undefined && item.removedLines !== undefined && (
-                  <span className="diff-stat-pill">
-                    <em className="stat-add">+{item.addedLines}</em>
-                    <em className="stat-del">-{item.removedLines}</em>
-                  </span>
-                )}
-                {canOpenFile && (
-                  <button
-                    type="button"
-                    className="tool-open-file-btn"
-                    onClick={() => onOpenFile(item.path, item.startLine)}
-                    title={`在编辑器打开 ${item.path}`}
-                  >
-                    打开文件
-                  </button>
-                )}
-                <span className={`tool-step-badge status-${status}`}>
-                  {toolStatusLabel(status)}
-                </span>
-              </div>
-              {diffText ? (
-                <details className="tool-step-details" open={status === 'completed'}>
-                  <summary>查看修改差异（{item.path || 'diff'}）</summary>
-                  <UnifiedDiffView diff={diffText} />
-                </details>
-              ) : previewText ? (
-                <details className="tool-step-details">
-                  <summary>查看工具返回详情</summary>
-                  <pre className="tool-step-output">{previewText}</pre>
-                </details>
-              ) : null}
-            </div>
-          );
+      {grouped.map((r) => {
+        if (r.kind === 'tool-group') {
+          return <ToolTraceGroup key={r.id} steps={r.steps} onOpenFile={onOpenFile} />;
         }
-
-        if (r.role === 'notice') {
-          return (
-            <div className="chat-message notice" key={r.id}>
-              <AlertTriangle size={16} />
-              <span>{r.text}</span>
-            </div>
-          );
-        }
-
-        return (
-          <div className={'chat-message ' + r.role} key={r.id}>
-            <div className="chat-role">
-              {r.role === 'user'
-                ? '你'
-                : r.role === 'agent'
-                  ? '科研助手'
-                  : r.role === 'error'
-                    ? '执行提示'
-                    : '任务状态'}
-            </div>
-            {r.role === 'agent' ? (
-              <MarkdownMessage text={r.text} />
-            ) : (
-              <pre className="chat-plain">{r.text}</pre>
-            )}
-          </div>
-        );
+        return <ChatMessageRow key={r.id} role={r.role} text={r.text} />;
       })}
     </>
   );
-}
+});
 
 function ExecutionEvent({event: e}: {event: Event}) {
   const item = e.item;
