@@ -72,6 +72,8 @@ import SettingsModal, {type ModelStatus, type SettingsTab} from './SettingsModal
 import {applyUiPreferences, loadUiPreferences, type UiPreferences} from './theme';
 import './ide.css';
 
+const WORKBENCH_NAME = 'Cell-free科研助手';
+
 type DrawerTab = 'editor' | 'acronyms' | 'symbols' | 'rebuttal' | 'knowledge' | 'skills';
 type JumpReturnTab = 'acronyms' | 'symbols' | 'rebuttal';
 
@@ -1174,11 +1176,11 @@ export default function Ide() {
       <div className="ide-body">
         <aside className="explorer" data-mode={sidebarTab}>
           <div className="sidebar-brand-row">
-            <div className="ide-logo">
+            <div className="ide-logo" title={WORKBENCH_NAME}>
               <span className="logo-symbol">
                 <MessageSquare size={14} />
               </span>
-              <b>无界</b>
+              <b>{WORKBENCH_NAME}</b>
             </div>
             <div className="sidebar-brand-actions">
               <button

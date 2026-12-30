@@ -537,7 +537,8 @@ code {
 .sidebar-brand-row {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px;
   padding: 12px 12px 8px 14px;
 }
 .ide-logo { display: flex; align-items: center; gap: 7px; white-space: nowrap; }
@@ -554,6 +555,7 @@ code {
 .sidebar-brand-actions {
   display: flex;
   align-items: center;
+  margin-left: auto;
   gap: 2px;
 }
 
@@ -5386,6 +5388,8 @@ code {
   .header-link > span, .header-ghost-btn > span { display: none; }
   .model-trigger { max-width: 140px; }
   .explorer { width: 228px; }
+  .sidebar-brand-row { padding-inline: 10px 8px; }
+  .ide-logo { gap: 5px; }
   .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .replace-grid { grid-template-columns: 1fr; }
 }
