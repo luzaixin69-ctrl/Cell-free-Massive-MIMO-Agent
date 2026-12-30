@@ -272,18 +272,31 @@ export function createIde(
   router.post('/login/cancel', (req, res) => {
     res.json({canceled: agent.account.cancel(req.body?.id)});
   });
+  router.post('/login/storage/dismiss', (req, res) => {
+    if (req.body?.storage !== transport.storage || !agent.account.dismissStorageFailure(req.body?.id)) {
+      return res.status(409).json({error: '存储状态已变化，请核实当前提示后重试。'});
+    }
+    res.json({storage: transport.storage});
+  });
   router.post('/login/storage', async (req, res) => {
     try {
       const scope = req.body?.storage;
       if (scope !== 'system' && scope !== 'private') throw Error('无效的存储选择。');
       if (req.body?.from !== transport.storage) throw Error('存储选择已变化，请刷新后重试。');
+      if (scope === transport.storage) throw Error('请选择另一存储。');
       if (polishModel?.busy) throw Error(storageBusy);
       await agent.selectStorage(scope);
       res.json({storage: transport.storage});
     } catch (e) {
       const storage = transport.storage;
       const current = storage === 'private' ? '工作台独立存储' : '本机原有存储';
-      res.status(400).json({storage, error: '切换失败，当前仍使用' + current + '。' + (e as Error).message});
+      const error = '切换失败，当前仍使用' + current + '。' + (e as Error).message;
+      const target = req.body?.storage;
+      if (req.body?.from === storage && (target === 'system' || target === 'private') && target !== storage) {
+        agent.account.storageFailed(error);
+        return res.status(400).json({storage, error, code: 'storage_switch_failed'});
+      }
+      res.status(400).json({storage, error});
     }
   });
   router.get('/terminal', (req, res) => res.json(terminal.list(String(req.query.projectId))));

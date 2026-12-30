@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import type {AgentTransport} from './agent.ts';
-import {homeError, policyError, protocolError, storageError, type CodexStorage} from './codex-storage.ts';
+import {homeError, homeFileError, policyError, protocolError, storageError, type CodexStorage} from './codex-storage.ts';
 
 type LoginType = 'chatgpt' | 'chatgptDeviceCode';
 type Phase = 'pending' | 'verifying' | 'confirmed' | 'failed' | 'canceled' | 'expired';
@@ -25,7 +25,7 @@ type Completion = {success: boolean; failure?: string};
 // Classify errors at the boundary, never store or relay CLI error text.
 export function loginFailure(error: unknown, storage: CodexStorage = 'system') {
   if (typeof error !== 'string') return;
-  if ([policyError, protocolError, homeError, storageError, readonlyError[storage], persistError].includes(error)) return error;
+  if ([policyError, protocolError, homeError, homeFileError, storageError, readonlyError[storage], persistError].includes(error)) return error;
   if (/managed policy|administrator|organization policy|forced_login_method|login method .*not allowed/i.test(error)) return policyError;
   if (/read[ -]?only|EROFS/i.test(error)) return readonlyError[storage];
   if (/persist_failed|credentials could not be saved|failed to (?:persist|save) credentials/i.test(error)) return persistError;
@@ -88,6 +88,10 @@ export class CodexAccount {
   private reading?: Promise<Snapshot>;
   private retry?: NodeJS.Timeout;
   private verificationError = '';
+  // A successful account/read only verifies the current store. It says nothing
+  // about the failed switch. Keep that failure across clients and page reloads.
+  private storageFailure?: {id: string; message: string};
+  private readOnlyAttempts = new Map<CodexStorage, Attempt>();
   private revision = 0;
 
   private invalidate() {
@@ -99,9 +103,22 @@ export class CodexAccount {
 
   get pending() { return !!this.loginId || !!this.starting; }
 
+  storageFailed(message: string) {
+    this.storageFailure = {id: randomUUID(), message};
+    this.changed();
+  }
+
+  dismissStorageFailure(id: unknown) {
+    if (!this.storageFailure || id !== this.storageFailure.id || this.transport.switching) return false;
+    this.storageFailure = undefined;
+    this.changed();
+    return true;
+  }
+
   storageChanged() {
     this.invalidate();
-    this.attempt = undefined;
+    this.storageFailure = undefined;
+    this.attempt = this.readOnlyAttempts.get(this.transport.storage ?? 'system');
     this.verificationError = '';
     this.changed();
   }
@@ -112,6 +129,7 @@ export class CodexAccount {
       throw Object.assign(Error('已有授权正在进行，请先取消再重试。'), {status: 409});
     }
     const early = this.starting = new Map<string, Completion>();
+    this.readOnlyAttempts.delete(this.transport.storage ?? 'system');
     this.attempt = undefined;
     this.verificationError = '';
     this.invalidate();
@@ -140,6 +158,7 @@ export class CodexAccount {
       const failure = loginFailure((e as Error)?.message, this.transport.storage);
       if (failure) {
         this.attempt = {id: randomUUID(), type, expiresAt: Date.now(), phase: 'failed', message: failure};
+        this.rememberReadOnly(this.attempt);
         this.changed();
         throw Error(failure);
       }
@@ -156,12 +175,18 @@ export class CodexAccount {
     void this.transport.call('account/login/cancel', {loginId}).catch(() => {});
   }
 
+  private rememberReadOnly(attempt: Attempt) {
+    const storage = this.transport.storage ?? 'system';
+    if (attempt.message === readonlyError[storage]) this.readOnlyAttempts.set(storage, attempt);
+  }
+
   private finish(phase: Phase, message: string) {
     clearTimeout(this.timer);
     clearTimeout(this.retry);
     this.loginId = undefined;
     this.invalidate();
     this.attempt = {...this.attempt!, phase, message};
+    this.rememberReadOnly(this.attempt);
     this.changed();
   }
 
@@ -267,7 +292,7 @@ export class CodexAccount {
       this.attempt = undefined;
     }
     const readOnly = this.attempt?.message === readonlyError[snapshot.storage ?? 'system'];
-    return {...snapshot, login: this.attempt, readOnly};
+    return {...snapshot, login: this.attempt, readOnly, storageFailure: this.storageFailure};
   }
 
   close() {

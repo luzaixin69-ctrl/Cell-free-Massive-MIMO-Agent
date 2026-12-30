@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test, type TestContext} from 'node:test';
-import {existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync} from 'node:fs';
+import {existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync} from 'node:fs';
 import {join, win32} from 'node:path';
 import {tmpdir} from 'node:os';
 import express from 'express';
@@ -60,7 +60,7 @@ function fixture(t: TestContext) {
   return {root, data, home, calls, accounts, messages, policies, files, load, settings, create};
 }
 
-test('storage endpoint reports the retained store after failed and stale switches', async t => {
+async function withStorageApi(t: TestContext, run: (f: ReturnType<typeof fixture>, base: string) => Promise<void>) {
   const f = fixture(t);
   const transport = new WorkbenchCodex(f.data, f.root, f.create, () => f.home);
   const ide = createIde(f.data, f.root, new CodexAdapter(f.root, f.settings, transport), f.settings);
@@ -71,7 +71,84 @@ test('storage endpoint reports the retained store after failed and stale switche
   try {
     const address = server.address();
     assert.ok(address && typeof address === 'object');
-    const select = () => fetch('http://127.0.0.1:' + address.port + '/login/storage', {
+    await run(f, 'http://127.0.0.1:' + address.port);
+  } finally {
+    server.close();
+    ide.close();
+  }
+}
+
+test('file collision survives status reads, stale dismissals and rechecks until retry or explicit dismissal', t =>
+  withStorageApi(t, async (f, base) => {
+    const post = (path: string, body: object) => fetch(base + path, {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
+    });
+    const status = async () => (await fetch(base + '/status?codex=1')).json();
+    const select = () => post('/login/storage', {from: 'system', storage: 'private'});
+    const dismiss = (id: string) => post('/login/storage/dismiss', {storage: 'system', id});
+    writeFileSync(f.home, 'fixture');
+    const failed = await select();
+    assert.equal(failed.status, 400);
+    const body = await failed.json();
+    assert.match(body.error, /仍使用本机原有存储.*同名文件/);
+    assert.ok(!body.error.includes(f.home));
+    const first = await status();
+    assert.equal(first.storageFailure.message, body.error);
+    assert.equal(first.storage, 'system');
+    assert.equal(first.accountType, 'apiKey');
+    assert.deepEqual((await status()).storageFailure, first.storageFailure);
+    assert.equal((await post('/login/storage', {from: 'system', storage: 'system'})).status, 400);
+    assert.deepEqual((await status()).storageFailure, first.storageFailure);
+    assert.equal((await select()).status, 400);
+    const second = await status();
+    assert.equal((await dismiss(first.storageFailure.id)).status, 409);
+    assert.deepEqual((await status()).storageFailure, second.storageFailure);
+    assert.equal((await dismiss(second.storageFailure.id)).status, 200);
+    assert.equal((await status()).storageFailure, undefined);
+    assert.equal((await status()).storage, 'system');
+    assert.equal((await select()).status, 400);
+    renameSync(f.home, f.home + '-fixture');
+    assert.ok((await status()).storageFailure);
+    assert.equal((await select()).status, 200);
+    const recovered = await status();
+    assert.equal(recovered.storage, 'private');
+    assert.equal(recovered.storageFailure, undefined);
+    assert.ok(!f.calls.some(c => c.method === 'account/login/start'));
+  }));
+
+test('abandoning a switch does not clear a known read-only login failure or alter a custom provider', t =>
+  withStorageApi(t, async (f, base) => {
+    const original = f.settings.update({mode: 'openai-compatible', presetId: 'ollama', baseUrl: 'http://localhost:11434/v1', model: 'fixture'});
+    const login = await fetch(base + '/login', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+    assert.equal(login.status, 200);
+    f.messages.get(undefined)!({method: 'account/login/completed', params: {
+      success: false, loginId: 'test', error: 'credential file is read-only: secret-path',
+    }});
+    writeFileSync(f.home, 'fixture');
+    const status = async () => (await fetch(base + '/status?codex=1')).json();
+    await status();
+    const failed = await fetch(base + '/login/storage', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({from: 'system', storage: 'private'}),
+    });
+    assert.equal(failed.status, 400);
+    const current = (await status()).codex;
+    assert.match(current.storageFailure.message, /同名文件/);
+    assert.equal(current.readOnly, true);
+    assert.equal((await fetch(base + '/login/storage/dismiss', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({id: current.storageFailure.id, storage: 'system'}),
+    })).status, 200);
+    const after = await status();
+    assert.equal(after.codex.storageFailure, undefined);
+    assert.equal(after.codex.readOnly, true);
+    assert.equal(after.providerMode, 'openai-compatible');
+    assert.deepEqual(f.settings.getPublic(), original);
+  }));
+
+test('storage endpoint reports the retained store after failed and stale switches', t =>
+  withStorageApi(t, async (f, base) => {
+    const select = () => fetch(base + '/login/storage', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({from: 'system', storage: 'private'}),
     });
@@ -87,11 +164,7 @@ test('storage endpoint reports the retained store after failed and stale switche
     const stale = await (await select()).json();
     assert.equal(stale.storage, 'private');
     assert.match(stale.error, /仍使用工作台独立存储/);
-  } finally {
-    server.close();
-    ide.close();
-  }
-});
+  }));
 
 test('read-only failure is redacted, selection persists, old login and threads remain separate', async t => {
   const f = fixture(t);
@@ -149,6 +222,21 @@ test('read-only failure is redacted, selection persists, old login and threads r
   assert.equal(f.calls.at(-1)?.home, undefined);
   assert.equal(f.calls.some(c => c.method === 'account/logout'), false);
   next.agent.close();
+});
+
+test('switching back restores the read-only warning for that store alone', async t => {
+  const f = fixture(t);
+  const {agent} = f.load();
+  await agent.login();
+  f.messages.get(undefined)!({method: 'account/login/completed', params: {
+    success: false, loginId: 'test', error: 'EROFS',
+  }});
+  await agent.codexStatus();
+  await agent.selectStorage('private');
+  assert.equal((await agent.codexStatus()).readOnly, false);
+  await agent.selectStorage('system');
+  assert.equal((await agent.codexStatus()).readOnly, true);
+  agent.close();
 });
 
 test('unavailable or malformed requirements fail closed without claiming an organization restriction', async t => {

@@ -9,6 +9,7 @@ export const policyError = '组织策略限制了本地使用、登录方式、�
 export const protocolError = '无法通过 Codex 协议核实配置要求。请检查 CLI 版本和本机服务连接后重试。';
 export const homeError = '无法确认 Codex 实际使用了指定的独立目录，请检查 CLI 版本和目录设置。';
 export const storageError = '无法使用工作台独立目录。请检查本机用户目录是否可用、是否与项目重叠，或联系管理员。';
+export const homeFileError = '工作台独立目录的位置已被同名文件占用。请先核实文件用途，解决冲突后重试切换。';
 export const storageBusy = '正在授权或执行任务，请等待结束再切换 Codex 存储。';
 
 // Rust's canonicalize may return a verbatim drive or UNC path. Never turn an
@@ -58,10 +59,12 @@ export function prepareHome(home: string, roots: string[]) {
     if (relative(parent, localPath(realpathSync.native(parent)))) throw Error();
     if (!existsSync(home)) mkdirSync(home, {mode: 0o700});
     const dir = lstatSync(home);
+    if (dir.isFile()) throw Error(homeFileError);
     if (!dir.isDirectory() || dir.isSymbolicLink() || relative(home, localPath(realpathSync.native(home)))) throw Error();
     if (process.platform !== 'win32' && ((dir.mode & 0o077) || dir.uid !== process.getuid?.())) throw Error();
     return home;
-  } catch {
+  } catch (e) {
+    if ((e as Error)?.message === homeFileError) throw e;
     throw Error(storageError);
   }
 }
@@ -177,7 +180,7 @@ export class WorkbenchCodex implements AgentTransport {
     } catch (e) {
       candidate?.close();
       const message = (e as Error)?.message;
-      throw Error([policyError, protocolError, homeError].includes(message) ? message : storageError);
+      throw Error([policyError, protocolError, homeError, homeFileError].includes(message) ? message : storageError);
     } finally {
       this.switching = false;
     }

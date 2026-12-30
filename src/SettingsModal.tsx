@@ -95,8 +95,10 @@ export default function SettingsModal({
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ok: boolean; message: string; detail?: string; latencyMs?: number}>();
   const [formError, setFormError] = useState('');
-  const [switchError, setSwitchError] = useState('');
+  const [writableAttempt, setWritableAttempt] = useState<string>();
   const {model, codex, login, waiting, link, authorizing, refresh} = connection;
+  const switchError = codex?.storageFailure?.message;
+  const readOnly = codex?.readOnly && (!login || login.id !== writableAttempt);
   const independent = codex?.storage === 'private';
   const usingCodexKey = codex?.accountType === 'apiKey';
   const codexMessage = usingCodexKey && !switchError && !codex?.readOnly
@@ -109,16 +111,13 @@ export default function SettingsModal({
     )) return;
     if (action === 'api' && codex?.accountType === 'chatgpt' &&
         !window.confirm('这会将当前存储中的 Codex 从 ChatGPT 登录切换为后端 API key。确认切换吗？')) return;
-    if (codex?.readOnly && action !== 'storage' && action !== 'cancel' &&
-        !window.confirm('上次登录因凭据只读而未保存。已确认当前存储恢复可写，并在此存储重新授权吗？')) return;
+    if (action === 'storage') setWritableAttempt(undefined);
     setFormError('');
     setTestResult(undefined);
     try {
       await connection.authorize(action);
-      if (action === 'storage') setSwitchError('');
     } catch (e) {
-      if (action === 'storage') setSwitchError((e as Error).message);
-      else setFormError((e as Error).message);
+      setFormError((e as Error).message);
     }
   };
 
@@ -210,7 +209,6 @@ export default function SettingsModal({
     try {
       if (mode === 'codex') {
         await refresh(true);
-        setSwitchError('');
         return;
       }
       setTestResult(await apiJson('/ide/settings/model/test', {
@@ -406,7 +404,7 @@ export default function SettingsModal({
                   </button>
                 </div>
 
-                {formError && formError !== login?.message && <div className="tool-alert error">{formError}</div>}
+                {formError && formError !== login?.message && formError !== switchError && <div className="tool-alert error">{formError}</div>}
 
                 {connection.error && <div className="tool-alert error" role="alert">{connection.error}</div>}
                 {mode === 'codex' ? (
@@ -420,8 +418,13 @@ export default function SettingsModal({
                         {switchError && <div role="alert" className="tool-alert error">{switchError}</div>}
                         <button type="button" disabled={authorizing || waiting || busy || testing}
                           onClick={() => loginAction('storage')}>
-                          {independent ? '切回本机原有存储' : '使用工作台独立存储'}
+                          {switchError ? (independent ? '重试切回本机原有存储' : '重试切换到工作台独立存储')
+                            : independent ? '切回本机原有存储' : '使用工作台独立存储'}
                         </button>
+                        {switchError && <button type="button" disabled={authorizing || waiting || busy || testing}
+                          onClick={() => loginAction('storage/dismiss')}>
+                          放弃切换，继续使用{independent ? '工作台独立存储' : '本机原有存储'}
+                        </button>}
                       </div>
                     )}
                     <div role="status">
@@ -454,10 +457,16 @@ export default function SettingsModal({
                             {login.phase === 'verifying' ? '停止核实' : '取消授权'}
                           </button>
                         </>
-                      ) : switchError || connection.error || !codex?.available ? (
-                        <small>请先确认存储可用，再点“重新核实授权”。切换失败时请勿向只读目录重复登录。</small>
+                      ) : switchError ? (
+                        <small>重新核实授权只检查当前账号。请重试切换或明确放弃切换，暂不向当前存储发起登录。</small>
+                      ) : connection.error || !codex?.available ? (
+                        <small>请先确认存储可用，再点“重新核实授权”。</small>
                       ) : codex?.issue === 'providerMismatch' ? (
                         <small>请先解决提供方不匹配，再点“重新核实授权”。</small>
+                      ) : readOnly ? (
+                        <button type="button" disabled={busy || testing} onClick={() => setWritableAttempt(login?.id)}>
+                          已确认当前存储恢复可写，显示登录选项
+                        </button>
                       ) : (
                         <>
                           <button type="button" disabled={!settings || busy} onClick={() => loginAction('chatgpt')}>

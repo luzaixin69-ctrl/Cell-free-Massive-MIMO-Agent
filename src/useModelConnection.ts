@@ -19,6 +19,7 @@ export type ModelStatus = {
   accountType?: CodexStatus['accountType'];
   storage?: CodexStatus['storage'];
   readOnly?: boolean;
+  storageFailure?: CodexStatus['storageFailure'];
 };
 
 export function useModelConnection(settingsOpen: boolean) {
@@ -76,7 +77,7 @@ export function useModelConnection(settingsOpen: boolean) {
     return () => { stopped = true; clearTimeout(timer); };
   }, [waiting, link, refresh]);
 
-  const authorize = async (action: 'chatgpt' | 'chatgptDeviceCode' | 'cancel' | 'api' | 'storage') => {
+  const authorize = async (action: 'chatgpt' | 'chatgptDeviceCode' | 'cancel' | 'api' | 'storage' | 'storage/dismiss') => {
     setAuthorizing(true);
     setLink(undefined);
     generation.current++;
@@ -86,9 +87,13 @@ export function useModelConnection(settingsOpen: boolean) {
         method: 'POST', headers: {'Content-Type': 'application/json'},
         body: JSON.stringify(action === 'storage'
           ? {from: codex?.storage, storage: codex?.storage === 'private' ? 'system' : 'private'}
+          : action === 'storage/dismiss' ? {id: codex?.storageFailure?.id, storage: codex?.storage}
           : start ? {type: action, storage: codex?.storage} : {id: login?.id, storage: codex?.storage}),
       });
       const result = await response.json();
+      // The refreshed status owns this warning, including retry and dismissal
+      // in another tab. Do not leave a second copy in the modal's form errors.
+      if (action === 'storage' && result.code === 'storage_switch_failed') return;
       if (!response.ok) throw Error(result.error || (action === 'storage' ? '未能确认存储切换结果。' : '无法启动官方授权，请重试。'));
       if (start) setLink(result);
     } finally {
