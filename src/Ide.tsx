@@ -12,8 +12,8 @@ import {
   ChevronsDownUp,
   Copy,
   File,
+  FileCheck2,
   FileCode2,
-  FileSearch,
   FileText,
   Folder,
   FolderOpen,
@@ -59,14 +59,14 @@ import {
   type ToolStepEntry,
 } from './conversation-turns';
 import MarkdownMessage, {copyTextToClipboard} from './MarkdownMessage';
-import ResearchToolsPanel, {
-  type AuditReport,
-  type CompileResult,
-  type ResearchTab,
-} from './ResearchToolsPanel';
+import AcronymsPanel, {type AcronymScanReport} from './AcronymsPanel';
+import KnowledgePanel, {type KnowledgeOverview} from './KnowledgePanel';
+import SkillsPanel, {type ResearchSkill} from './SkillsPanel';
 import SettingsModal, {type ModelStatus, type SettingsTab} from './SettingsModal';
 import {applyUiPreferences, loadUiPreferences, type UiPreferences} from './theme';
 import './ide.css';
+
+type DrawerTab = 'editor' | 'acronyms' | 'knowledge' | 'skills';
 
 type Project = {id: string; name: string; root: string};
 type Entry = FileTreeEntry;
@@ -102,9 +102,9 @@ export default function Ide() {
   const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth >= 820);
   const [sidebarTab, setSidebarTab] = useState<'sessions' | 'files'>('sessions');
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [drawerTab, setDrawerTab] = useState<ResearchTab>('editor');
+  const [drawerTab, setDrawerTab] = useState<DrawerTab>('editor');
   const [drawerExpanded, setDrawerExpanded] = useState(false);
-  const [returnTab, setReturnTab] = useState<Exclude<ResearchTab, 'editor'> | null>(null);
+  const [returnTab, setReturnTab] = useState<'acronyms' | null>(null);
   const [terminalOpen, setTerminalOpen] = useState(false);
 
   const [projects, setProjects] = useState<Project[]>([]);
@@ -143,8 +143,9 @@ export default function Ide() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('appearance');
   const [profile, setProfile] = useState<any>();
-  const [auditReport, setAuditReport] = useState<AuditReport>();
-  const [compileResult, setCompileResult] = useState<CompileResult>();
+  const [acronymReport, setAcronymReport] = useState<AcronymScanReport>();
+  const [knowledgeOverview, setKnowledgeOverview] = useState<KnowledgeOverview | null>(null);
+  const [skills, setSkills] = useState<ResearchSkill[]>([]);
 
   const [bottomHeight, setBottomHeight] = useState(250);
   const [drawerWidth, setDrawerWidth] = useState(() =>
@@ -257,6 +258,12 @@ export default function Ide() {
     void api('/project')
       .then((p) => setProfile(p.profile))
       .catch(() => {});
+    void ide('/knowledge/overview')
+      .then(setKnowledgeOverview)
+      .catch(() => {});
+    void ide('/skills')
+      .then((d) => setSkills(Array.isArray(d?.skills) ? d.skills : []))
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -272,8 +279,7 @@ export default function Ide() {
     setSessionId('');
     setJobs([]);
     setTerminalId('');
-    setAuditReport(undefined);
-    setCompileResult(undefined);
+    setAcronymReport(undefined);
     setReturnTab(null);
     if (!projectId) {
       setDrawerOpen(false);
@@ -631,14 +637,21 @@ export default function Ide() {
     }
   };
 
-  const openResearchDrawer = (tab: ResearchTab) => {
+  const toggleComposerDrawer = (tab: Exclude<DrawerTab, 'editor'>) => {
+    if (drawerOpen && drawerTab === tab) {
+      setDrawerOpen(false);
+      return;
+    }
     setDrawerTab(tab);
     setDrawerOpen(true);
     setReturnTab(null);
   };
 
-  const openFileRef = useRef<(path: string, line?: number, fromTab?: Exclude<ResearchTab, 'editor'>) => Promise<void>>(async () => {});
-  const openFile = (path: string, line?: number, fromTab?: Exclude<ResearchTab, 'editor'>) =>
+  const mountedTopicCount = knowledgeOverview?.mountedTopicIds.length ?? 0;
+  const enabledSkillCount = skills.filter((s) => s.enabled).length;
+
+  const openFileRef = useRef<(path: string, line?: number, fromTab?: 'acronyms') => Promise<void>>(async () => {});
+  const openFile = (path: string, line?: number, fromTab?: 'acronyms') =>
     work(async () => {
       const normalized = path.replaceAll('\\', '/').replace(/^\.\//, '');
       if (tabsRef.current.some((t) => t.path === normalized)) {
@@ -1024,30 +1037,6 @@ export default function Ide() {
 
         <div className="header-actions">
           <button
-            className={'header-ghost-btn ' + (drawerOpen && drawerTab !== 'editor' ? 'active' : '')}
-            onClick={() =>
-              drawerOpen && drawerTab !== 'editor'
-                ? setDrawerOpen(false)
-                : openResearchDrawer('audit')
-            }
-            title="论文体检、隔离编译、MATLAB 出图与受保护润色"
-          >
-            <Wrench size={14} />
-            <span>科研工具</span>
-          </button>
-
-          <a
-            className="header-link"
-            href="/?research=1"
-            target="_blank"
-            rel="noreferrer"
-            title="打开文献知识库与领域问答"
-          >
-            <BookOpen size={14} />
-            <span>知识库</span>
-          </a>
-
-          <button
             className="model-trigger"
             onClick={() => openSettings('model')}
             title={model.message}
@@ -1345,7 +1334,7 @@ export default function Ide() {
                     <span>
                       {model.providerMode === 'openai-compatible'
                         ? model.message
-                        : '连接 Codex 订阅或配置 OpenAI 兼容 API 开始对话；文件、体检、编译与终端可直接使用。'}
+                        : '连接 Codex 订阅或配置 OpenAI 兼容 API 开始对话；文件、缩写检查、本地知识库检索与终端可直接使用。'}
                     </span>
                     <button onClick={() => openSettings('model')}>配置模型 / API</button>
                   </div>
@@ -1370,25 +1359,8 @@ export default function Ide() {
                     </div>
                     <h1>一起推进你的通信研究</h1>
                     <p>
-                      阅读本地论文与仿真代码，一站式深度体检、隔离编译预览与规范出图。
+                      阅读本地论文与仿真代码，在下方工具栏随时调用 TeX 缩写检查、Cell-Free 专著知识库与自定义科研 Skills。
                     </p>
-
-                    {project && (
-                      <div className="quick-research-bar">
-                        <button onClick={() => openResearchDrawer('audit')}>
-                          <FileSearch size={14} /> 论文深度体检
-                        </button>
-                        <button onClick={() => openResearchDrawer('compile')}>
-                          <FileText size={14} /> LaTeX 隔离编译
-                        </button>
-                        <button onClick={() => openResearchDrawer('figures')}>
-                          <ImageIcon size={14} /> MATLAB 出图
-                        </button>
-                        <button onClick={() => openResearchDrawer('polish')}>
-                          <Sparkles size={14} /> 润色与替换
-                        </button>
-                      </div>
-                    )}
 
                     <div className="task-suggestions">
                       <button
@@ -1409,9 +1381,6 @@ export default function Ide() {
                       >
                         <FolderOpen size={14} /> 核对论文与代码
                       </button>
-                      <a href="/?research=1" target="_blank" rel="noreferrer">
-                        <BookOpen size={14} /> 查阅知识库
-                      </a>
                     </div>
 
                     {!project && (
@@ -1665,6 +1634,56 @@ export default function Ide() {
                       >
                         <TerminalSquare size={15} />
                       </button>
+
+                      <span className="composer-divider" aria-hidden="true" />
+
+                      <button
+                        type="button"
+                        className={
+                          'composer-tool-btn ' +
+                          (drawerOpen && drawerTab === 'acronyms' ? 'is-active' : '')
+                        }
+                        onClick={() => toggleComposerDrawer('acronyms')}
+                        title="扫描 TeX 论文 Abstract 与正文独立域缩写并支持红绿 diff 一键修复"
+                      >
+                        <FileCheck2 size={13.5} />
+                        <span>缩写检查</span>
+                        {acronymReport && acronymReport.summary.total > 0 && (
+                          <em className="composer-badge">{acronymReport.summary.total}</em>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        className={
+                          'composer-tool-btn ' +
+                          (drawerOpen && drawerTab === 'knowledge' ? 'is-active' : '')
+                        }
+                        onClick={() => toggleComposerDrawer('knowledge')}
+                        title="Cell-Free 内置专著、多专题挂载、论文导入与 AI 知识卡编译"
+                      >
+                        <BookOpen size={13.5} />
+                        <span>知识库</span>
+                        <em className={'composer-badge' + (mountedTopicCount > 0 ? ' active' : '')}>
+                          {mountedTopicCount}
+                        </em>
+                      </button>
+
+                      <button
+                        type="button"
+                        className={
+                          'composer-tool-btn ' +
+                          (drawerOpen && drawerTab === 'skills' ? 'is-active' : '')
+                        }
+                        onClick={() => toggleComposerDrawer('skills')}
+                        title="科研写作与审查 SKILL 管理、中英双语切换与自定义导入"
+                      >
+                        <Sparkles size={13.5} />
+                        <span>Skills</span>
+                        <em className={'composer-badge' + (enabledSkillCount > 0 ? ' active' : '')}>
+                          {enabledSkillCount}
+                        </em>
+                      </button>
                     </div>
 
                     <div className="composer-right-controls">
@@ -1716,29 +1735,25 @@ export default function Ide() {
                     编辑器
                   </button>
                   <button
-                    className={drawerTab === 'audit' ? 'active' : ''}
-                    onClick={() => setDrawerTab('audit')}
+                    className={drawerTab === 'acronyms' ? 'active' : ''}
+                    onClick={() => setDrawerTab('acronyms')}
                   >
-                    论文体检
-                    {auditReport && <em className="tab-count">{auditReport.summary.total}</em>}
+                    缩写检查
+                    {acronymReport && <em className="tab-count">{acronymReport.summary.total}</em>}
                   </button>
                   <button
-                    className={drawerTab === 'compile' ? 'active' : ''}
-                    onClick={() => setDrawerTab('compile')}
+                    className={drawerTab === 'knowledge' ? 'active' : ''}
+                    onClick={() => setDrawerTab('knowledge')}
                   >
-                    隔离编译
+                    知识库
+                    {mountedTopicCount > 0 && <em className="tab-count">{mountedTopicCount}</em>}
                   </button>
                   <button
-                    className={drawerTab === 'figures' ? 'active' : ''}
-                    onClick={() => setDrawerTab('figures')}
+                    className={drawerTab === 'skills' ? 'active' : ''}
+                    onClick={() => setDrawerTab('skills')}
                   >
-                    MATLAB 出图
-                  </button>
-                  <button
-                    className={drawerTab === 'polish' ? 'active' : ''}
-                    onClick={() => setDrawerTab('polish')}
-                  >
-                    替换/润色
+                    Skills
+                    {enabledSkillCount > 0 && <em className="tab-count">{enabledSkillCount}</em>}
                   </button>
                 </div>
                 <div className="drawer-win-actions">
@@ -1771,7 +1786,7 @@ export default function Ide() {
                         }}
                       >
                         <ArrowLeft size={13} />
-                        {returnTab === 'audit' ? '返回体检' : '返回编译'}
+                        返回缩写检查
                       </button>
                     )}
                     {tabs.map((t) => (
@@ -1911,28 +1926,28 @@ export default function Ide() {
                     </div>
                   )}
                 </>
-              ) : (
-                <ResearchToolsPanel
-                  activeTab={drawerTab}
+              ) : drawerTab === 'acronyms' ? (
+                <AcronymsPanel
                   projectId={projectId}
                   projectName={project?.name}
-                  activeFile={file ? {path: file.path, content: file.content} : undefined}
-                  modelLoggedIn={model.loggedIn}
-                  onJumpToLocation={(filePath, line, from) => void openFile(filePath, line, from)}
-                  onApplyTextToEditor={(nextText) => {
-                    if (!file) return;
-                    setTabs((list) =>
-                      list.map((t) => (t.path === file.path ? {...t, content: nextText} : t)),
-                    );
-                    setDrawerTab('editor');
-                  }}
-                  onOpenMainTex={(texPath) => void openFile(texPath)}
-                  onOpenModelModal={() => openSettings('model')}
+                  report={acronymReport}
+                  onReportChange={setAcronymReport}
+                  onJumpToLocation={(filePath, line) => void openFile(filePath, line, 'acronyms')}
                   onNotify={(msg) => setNotice(msg)}
-                  auditReport={auditReport}
-                  setAuditReport={setAuditReport}
-                  compileResult={compileResult}
-                  setCompileResult={setCompileResult}
+                />
+              ) : drawerTab === 'knowledge' ? (
+                <KnowledgePanel
+                  overview={knowledgeOverview}
+                  onOverviewChange={setKnowledgeOverview}
+                  onOpenModelSettings={() => openSettings('model')}
+                  onNotify={(msg) => setNotice(msg)}
+                />
+              ) : (
+                <SkillsPanel
+                  skills={skills}
+                  onSkillsChange={setSkills}
+                  onOpenModelSettings={() => openSettings('model')}
+                  onNotify={(msg) => setNotice(msg)}
                 />
               )}
             </section>

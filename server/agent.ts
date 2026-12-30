@@ -47,6 +47,16 @@ export interface AgentTransport {
   version?: string;
 }
 
+export type AgentResearchContextProvider = {
+  buildTurnContext: (userText: string) => {
+    knowledgeBlock: string;
+    skillsBlock: string;
+    mountedTopics: Array<{id: string; name: string}>;
+    knowledgeHitCount: number;
+    enabledSkills: Array<{id: string; name: string}>;
+  };
+};
+
 export interface CodingAgentAdapter {
   status(): Promise<{
     available: boolean;
@@ -211,6 +221,7 @@ export class CodexCodingAgent implements CodingAgentAdapter {
     private transport: AgentTransport,
     private apiKeySource: () => string | undefined = () => process.env.OPENAI_API_KEY,
     private modelSettings?: ModelSettingsStore,
+    private researchContext?: AgentResearchContextProvider,
   ) {
     const file = join(files.data, 'sessions.json');
     this.sessions = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : [];
@@ -374,18 +385,19 @@ export class CodexCodingAgent implements CodingAgentAdapter {
     return {ok: true};
   }
 
-  private buildOpenAiCompatibleMessages(
+  buildOpenAiCompatibleMessages(
     s: AgentSession,
     projectName: string,
     projectRoot: string,
     toolsEnabled = true,
+    latestUserQuery?: string,
   ): ChatMessage[] {
     const permDesc =
       s.permission === 'workspace-write'
         ? 'workspace-write（允许写入：可以浏览、读取、搜索项目文件；调用 edit_file / write_file / run_command 时会弹出审批卡片，由用户点击“批准”后才会真正落盘或执行）'
         : 'read-only（只读模式：可以浏览、读取、搜索项目文件；禁止直接写入文件或执行终端命令，如用户要求改文件请提示用户在界面切换到“允许写入”权限）';
 
-    const systemContent = toolsEnabled
+    let systemContent = toolsEnabled
       ? [
           `你是 Cell-free Massive MIMO 科研工作台的本地 Coding Agent。`,
           `你已经直接接入用户本机的项目目录：`,
@@ -409,6 +421,22 @@ export class CodexCodingAgent implements CodingAgentAdapter {
           `- 科研回答须严谨准确，严禁编造文件内容、仿真数值或文献引用。`,
         ].join('\n')
       : `你是 Cell-free Massive MIMO 科研工作台的对话助手。当前打开的项目为「${projectName}」（目录：${projectRoot}）。当前所选模型不支持工具调用，已降级为纯文本对话模式，无法直接读写磁盘文件。请严谨回答用户问题，不编造数据或引用。`;
+
+    if (this.researchContext) {
+      const effectiveQuery =
+        latestUserQuery ||
+        [...s.events]
+          .reverse()
+          .find((e) => e.type === 'user-message' && typeof e.text === 'string')?.text ||
+        '';
+      const ctx = this.researchContext.buildTurnContext(String(effectiveQuery));
+      if (ctx.skillsBlock) {
+        systemContent += `\n\n${ctx.skillsBlock}`;
+      }
+      if (ctx.knowledgeBlock) {
+        systemContent += `\n\n${ctx.knowledgeBlock}`;
+      }
+    }
 
     const msgs: ChatMessage[] = [{role: 'system', content: systemContent}];
     for (const e of s.events.slice(-60)) {
@@ -1031,8 +1059,16 @@ export class CodexCodingAgent implements CodingAgentAdapter {
         return;
       }
 
+      const turnCtx = this.researchContext?.buildTurnContext(text);
       const baseInstructions =
         '你是本地项目 coding agent。工作目录是用户选定的项目。可按用户任务读取文件、执行命令和修改文件；遵守官方沙箱和审批。默认不要读取隐藏文件、凭据、认证文件、私钥，不访问项目外数据，除非用户明确请求并完成相应审批。不要把科研知识库示例当成事实来源。Cell-free Massive MIMO 是用户研究画像的默认领域。';
+      const turnInputParts: string[] = [];
+      if (turnCtx?.skillsBlock) turnInputParts.push(turnCtx.skillsBlock);
+      if (turnCtx?.knowledgeBlock) turnInputParts.push(turnCtx.knowledgeBlock);
+      const effectiveTurnText =
+        turnInputParts.length > 0
+          ? `${turnInputParts.join('\n\n')}\n\n【用户问题/指令】\n${text}`
+          : text;
       if (!s.threadId) {
         const params: ThreadStartParams = {
           model: process.env.RESEARCH_MODEL || undefined,
@@ -1081,7 +1117,7 @@ export class CodexCodingAgent implements CodingAgentAdapter {
                 excludeTmpdirEnvVar: true,
                 excludeSlashTmp: true,
               },
-        input: [{type: 'text', text, text_elements: []}],
+        input: [{type: 'text', text: effectiveTurnText, text_elements: []}],
       };
       const r = await this.transport.call('turn/start', params);
       s.turnId = r.turn.id;

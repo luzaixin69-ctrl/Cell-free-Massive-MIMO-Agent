@@ -1,1 +1,9 @@
-import React from 'react';import {createRoot} from 'react-dom/client'; const component=new URLSearchParams(location.search).has('research')?import('./ResearchWorkbench'):import('./Ide'); void component.then(({default:App})=>createRoot(document.getElementById('root')!).render(<React.StrictMode><App/></React.StrictMode>));
+import React from 'react';
+import {createRoot} from 'react-dom/client';
+import Ide from './Ide';
+
+createRoot(document.getElementById('root')!).render(
+  <React.StrictMode>
+    <Ide />
+  </React.StrictMode>,
+);

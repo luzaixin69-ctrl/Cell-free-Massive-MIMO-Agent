@@ -1,0 +1,330 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {existsSync, mkdirSync, mkdtempSync, rmSync} from 'node:fs';
+import {join, resolve} from 'node:path';
+import type {AddressInfo} from 'node:net';
+import http from 'node:http';
+import {
+  KnowledgeStore,
+  createKnowledgeModelRunner,
+  CELL_FREE_BOOK_META,
+} from './knowledge.ts';
+import {ModelSettingsStore} from './llm-settings.ts';
+import {FileWorkspace} from './files.ts';
+import {EventHub} from './events.ts';
+import {CodexCodingAgent, type AgentTransport} from './agent.ts';
+
+function tempDir(prefix: string) {
+  const parent = resolve(import.meta.dirname, '../data/ide-tests');
+  mkdirSync(parent, {recursive: true});
+  const dir = mkdtempSync(join(parent, prefix));
+  return {dir, cleanup: () => rmSync(dir, {recursive: true, force: true})};
+}
+
+function buildTinyPdfBuffer(text: string): Buffer {
+  const safeText = text.replace(/[()\\]/g, ' ');
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  ];
+  const stream = `BT /F1 12 Tf 24 340 Td (${safeText}) Tj ET`;
+  objects.push(`<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`);
+  let pdf = '%PDF-1.4\n';
+  const offsets = [0];
+  objects.forEach((obj, i) => {
+    offsets.push(Buffer.byteLength(pdf));
+    pdf += `${i + 1} 0 obj\n${obj}\nendobj\n`;
+  });
+  const xref = Buffer.byteLength(pdf);
+  pdf +=
+    `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n` +
+    offsets.slice(1).map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('') +
+    `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+  return Buffer.from(pdf);
+}
+
+class MockNoopTransport implements AgentTransport {
+  async call() {
+    return {};
+  }
+  respond() {}
+  reject() {}
+  subscribe() {
+    return () => {};
+  }
+  close() {}
+}
+
+test('indexes real cell-free-book.pdf into SQLite FTS5 with accurate chapters/pages and honest no-match behavior', async () => {
+  const sharedBuiltinDir = resolve(import.meta.dirname, '../data/knowledge/builtin');
+  assert.ok(
+    existsSync(join(sharedBuiltinDir, 'cell-free-book.pdf')),
+    'Expected data/knowledge/builtin/cell-free-book.pdf to exist locally',
+  );
+
+  const tmp = tempDir('kb-book-');
+  const store = new KnowledgeStore(tmp.dir, undefined, sharedBuiltinDir);
+  try {
+    assert.equal(store.storageEngine, 'sqlite');
+    assert.equal(store.ftsEnabled, true);
+
+    const index = await store.bootstrapBuiltinBook();
+    assert.ok(index.pageCount >= 200, `Expected real monograph pages, got ${index.pageCount}`);
+    assert.ok(index.chunks.length >= 250, `Expected real chunks, got ${index.chunks.length}`);
+    assert.equal(index.meta.doi, CELL_FREE_BOOK_META.doi);
+
+    // Real English search: pilot contamination
+    const enSearch = store.search({query: 'pilot contamination', topicIds: ['cell-free-book'], limit: 5});
+    assert.ok(enSearch.hits.length >= 1, 'Expected hits for pilot contamination');
+    assert.equal(enSearch.hits[0].layer, 'builtin-book');
+    assert.ok(typeof enSearch.hits[0].pdfPage === 'number' && enSearch.hits[0].pdfPage > 1);
+    assert.ok(enSearch.hits[0].chapter && enSearch.hits[0].chapter.length > 0);
+    assert.ok(enSearch.hits[0].snippet.toLowerCase().includes('pilot'));
+
+    // Cross-lingual Chinese search: 导频污染 -> real monograph pages
+    const zhSearch = store.search({query: '导频污染', topicIds: ['cell-free-book'], limit: 5});
+    assert.ok(zhSearch.hits.length >= 1, 'Expected cross-lingual hits for 导频污染');
+    assert.equal(zhSearch.hits[0].topicId, 'cell-free-book');
+
+    // Context reader returns authentic full page text & attribution
+    const ctx = store.getContext({
+      sourceId: CELL_FREE_BOOK_META.id,
+      chunkId: enSearch.hits[0].chunkId,
+      page: enSearch.hits[0].pdfPage,
+    });
+    assert.ok(ctx.fullText.length > 100);
+    assert.ok(ctx.attribution?.includes('Demir'));
+
+    // Unmatched gibberish returns 0 hits with honest message
+    const miss = store.search({query: 'zxqvbnm_nonexistent_token_98765', topicIds: ['cell-free-book']});
+    assert.equal(miss.hits.length, 0);
+    assert.ok(miss.noMatchMessage?.includes('未在当前选中'));
+
+    // Persistence check: reopen SQLite DB without re-extracting PDF
+    store.close();
+    const reopened = new KnowledgeStore(tmp.dir, undefined, sharedBuiltinDir);
+    try {
+      const ov = reopened.getOverview();
+      assert.equal(ov.builtinBook.indexed, true);
+      assert.equal(ov.builtinBook.pageCount, index.pageCount);
+      const afterReopen = reopened.search({query: 'MMSE combining', topicIds: ['cell-free-book'], limit: 3});
+      assert.ok(afterReopen.hits.length >= 1);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    store.close();
+    tmp.cleanup();
+  }
+});
+
+test('enforces multi-select topic isolation in search and Agent prompt context, plus local paper import', async () => {
+  const tmp = tempDir('kb-iso-');
+  const store = new KnowledgeStore(tmp.dir);
+  try {
+    // Import a local PDF into SWIPT and a markdown note into MA
+    const swiptDoc = await store.importDocument({
+      fileName: 'swipt-paper.pdf',
+      buffer: buildTinyPdfBuffer('SWIPT nonlinear rectifier swiptalpha771 power splitting'),
+      topicId: 'swipt',
+      title: 'Nonlinear SWIPT Cell-Free Paper',
+    });
+    assert.equal(swiptDoc.fileType, 'pdf');
+    assert.ok(swiptDoc.rawChunks.length >= 1);
+
+    const maDoc = await store.importDocument({
+      fileName: 'ma-notes.md',
+      buffer: Buffer.from('# Movable Antenna Notes\nmabetagamma882 field-response channel\n', 'utf8'),
+      topicId: 'ma',
+    });
+    assert.equal(maDoc.fileType, 'md');
+
+    // Mount ONLY 'swipt'
+    store.setMountedTopics(['swipt']);
+    const swiptHit = store.search({query: 'swiptalpha771'});
+    assert.equal(swiptHit.hits.length, 1);
+    assert.equal(swiptHit.hits[0].topicId, 'swipt');
+    assert.equal(swiptHit.hits[0].sourceId, swiptDoc.id);
+
+    // Querying MA marker while only SWIPT is mounted must return 0 hits!
+    const isolatedMiss = store.search({query: 'mabetagamma882'});
+    assert.equal(isolatedMiss.hits.length, 0);
+
+    // Verify Agent prompt builder strictly isolates mounted topics
+    const files = new FileWorkspace(join(tmp.dir, 'ide'));
+    const projRoot = join(tmp.dir, 'proj');
+    mkdirSync(projRoot, {recursive: true});
+    const proj = files.add(projRoot);
+    const agent = new CodexCodingAgent(
+      files,
+      new EventHub(),
+      new MockNoopTransport(),
+      () => undefined,
+      undefined,
+      {
+        buildTurnContext: (q) => {
+          const k = store.buildAgentKnowledgeContext(q);
+          return {
+            knowledgeBlock: k.promptBlock,
+            skillsBlock: '',
+            mountedTopics: k.mountedTopics,
+            knowledgeHitCount: k.hits.length,
+            enabledSkills: [],
+          };
+        },
+      },
+    );
+    const sess = agent.create(proj.id, 'read-only');
+    const msgsSwipt = agent.buildOpenAiCompatibleMessages(
+      sess,
+      proj.name,
+      proj.root,
+      true,
+      'swiptalpha771',
+    );
+    const sysSwipt = String(msgsSwipt[0].content || '');
+    assert.ok(sysSwipt.includes('Nonlinear SWIPT Cell-Free Paper'));
+    assert.ok(!sysSwipt.includes('mabetagamma882'));
+
+    const msgsMaWhileUnmounted = agent.buildOpenAiCompatibleMessages(
+      sess,
+      proj.name,
+      proj.root,
+      true,
+      'mabetagamma882',
+    );
+    const sysUnmounted = String(msgsMaWhileUnmounted[0].content || '');
+    assert.ok(!sysUnmounted.includes('mabetagamma882'));
+    assert.ok(sysUnmounted.includes('未在已挂载知识库中命中'));
+  } finally {
+    store.close();
+    tmp.cleanup();
+  }
+});
+
+test('AI compilation enforces token estimate & confirmation, reports unconfigured model, compiles via local Mock server, and supports cancellation', async () => {
+  const tmp = tempDir('kb-compile-');
+  const settings = new ModelSettingsStore(tmp.dir, () => undefined);
+  const runner = createKnowledgeModelRunner(settings);
+  const store = new KnowledgeStore(tmp.dir, runner);
+
+  // Start local Mock OpenAI-compatible HTTP server (zero external calls!)
+  let mockDelayMs = 0;
+  const mockServer = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk;
+    });
+    req.on('end', () => {
+      const finish = () => {
+        if (res.writableEnded || req.destroyed) return;
+        const cards = [
+          {
+            category: '系统模型',
+            title: 'STAR-RIS 透反射耦合模型',
+            content: '论文建立了 STAR-RIS 辅助 Cell-Free SWIPT 系统的级联信道与非线性整流模型。',
+            sourcePages: 'L1-24',
+          },
+          {
+            category: '方法与算法',
+            title: '交替优化框架',
+            content: '采用惩罚对偶分解（PDD）与逐次凸逼近（SCA）联合优化波束与相移。',
+            sourcePages: 'L1-24',
+          },
+        ];
+        res.writeHead(200, {'Content-Type': 'application/json'});
+        res.end(
+          JSON.stringify({
+            id: 'mock-compile-1',
+            model: 'mock-local-model',
+            choices: [
+              {
+                index: 0,
+                message: {role: 'assistant', content: JSON.stringify(cards)},
+                finish_reason: 'stop',
+              },
+            ],
+          }),
+        );
+      };
+      if (mockDelayMs > 0) {
+        const t = setTimeout(finish, mockDelayMs);
+        req.on('close', () => clearTimeout(t));
+      } else {
+        finish();
+      }
+    });
+  });
+
+  await new Promise<void>((res) => mockServer.listen(0, '127.0.0.1', () => res()));
+  const mockPort = (mockServer.address() as AddressInfo).port;
+
+  try {
+    const doc = await store.importDocument({
+      fileName: 'mock-paper.tex',
+      buffer: Buffer.from(
+        '\\section{System Model}\nWe study STAR-RIS assisted Cell-Free SWIPT with PDD and SCA optimization.\n',
+        'utf8',
+      ),
+      topicId: 'ris-starris',
+      title: 'STAR-RIS SWIPT Draft',
+    });
+
+    // 1. Estimate warns about token usage and shows modelReady=false before configuration
+    const estUnready = await store.estimateCompilation(doc.id);
+    assert.ok(estUnready.estimatedTokens > 0);
+    assert.ok(estUnready.warningText.includes('Token'));
+    assert.equal(estUnready.modelReady, false);
+
+    // 2. Rejects without confirm=true
+    await assert.rejects(() => store.startAiCompilation(doc.id, {confirm: false}), /确认/);
+
+    // 3. Rejects with MODEL_NOT_CONFIGURED when model is not ready
+    await assert.rejects(
+      () => store.startAiCompilation(doc.id, {confirm: true}),
+      (err: any) => err?.code === 'MODEL_NOT_CONFIGURED',
+    );
+
+    // 4. Configure local Mock HTTP endpoint
+    settings.update({
+      mode: 'openai-compatible',
+      presetId: 'custom',
+      baseUrl: `http://127.0.0.1:${mockPort}/v1`,
+      model: 'mock-local-model',
+      apiKey: 'sk-local-mock-test-only',
+    });
+
+    const estReady = await store.estimateCompilation(doc.id);
+    assert.equal(estReady.modelReady, true);
+
+    // 5. Run compilation via mock server and wait for completion
+    const job = await store.startAiCompilation(doc.id, {confirm: true});
+    let latest = job;
+    for (let i = 0; i < 40 && latest.status === 'running'; i++) {
+      await new Promise((r) => setTimeout(r, 40));
+      latest = store.getCompileJob(job.id);
+    }
+    assert.equal(latest.status, 'completed', JSON.stringify(latest));
+    assert.equal(latest.cardsCreated, 2);
+
+    // Both raw text layer and compiled cards layer are searchable and distinct!
+    store.setMountedTopics(['ris-starris']);
+    const compiledHits = store.search({query: '惩罚对偶分解', topicIds: ['ris-starris']});
+    assert.ok(compiledHits.hits.some((h) => h.layer === 'compiled-card'));
+    const rawHits = store.search({query: 'STAR-RIS assisted Cell-Free', topicIds: ['ris-starris']});
+    assert.ok(rawHits.hits.some((h) => h.layer === 'raw-text'));
+
+    // 6. Test cancellation on slow mock request
+    mockDelayMs = 4000;
+    const slowJob = await store.startAiCompilation(doc.id, {confirm: true});
+    await new Promise((r) => setTimeout(r, 30));
+    const canceled = store.cancelCompileJob(slowJob.id);
+    assert.equal(canceled.status, 'canceled');
+  } finally {
+    store.close();
+    await new Promise<void>((res) => mockServer.close(() => res()));
+    tmp.cleanup();
+  }
+});

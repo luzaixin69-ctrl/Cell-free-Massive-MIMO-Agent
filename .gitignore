@@ -4,3 +4,8 @@ data/
 tools/
 git-checkout/
 *.log
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3

@@ -1,39 +1,555 @@
-import {Router} from 'express';import {join} from 'node:path';import {diffLines} from 'diff';import {FileWorkspace} from './files.ts';import {EventHub} from './events.ts';import {CommandTerminal} from './terminal.ts';import {CodexTransport,CodexCodingAgent} from './agent.ts';
-import {directoryPlaces,browseDirectory,pickNativeDirectory,NativePickerBusyError,type NativePickRunner} from './directories.ts';
-import {replaceTex} from './core.ts';import {protectPolish,restorePolish} from './polish.ts';
+import {Router} from 'express';
+import multer from 'multer';
+import {FileWorkspace} from './files.ts';
+import {EventHub} from './events.ts';
+import {CommandTerminal} from './terminal.ts';
+import {CodexTransport, CodexCodingAgent, type AgentResearchContextProvider} from './agent.ts';
+import {
+  directoryPlaces,
+  browseDirectory,
+  pickNativeDirectory,
+  NativePickerBusyError,
+  type NativePickRunner,
+} from './directories.ts';
 import type {CodexAdapter} from './model.ts';
 import {ModelSettingsStore} from './llm-settings.ts';
-import {
-  auditPaperProject,
-  compileLatexIsolated,
-  detectToolchain,
-  exportMatlabFigures,
-  listProjectFigures,
-  resolveBuildPdf,
-  resolveExportedFigure,
-} from './research.ts';
-export function createIde(data:string,defaultRoot:string,polishModel?:CodexAdapter,modelSettings?:ModelSettingsStore,nativePicker:NativePickRunner=pickNativeDirectory){const files=new FileWorkspace(data);const hub=new EventHub();const terminal=new CommandTerminal(files,hub);const settings=modelSettings||new ModelSettingsStore(data);const agent=new CodexCodingAgent(files,hub,new CodexTransport(defaultRoot),()=>process.env.OPENAI_API_KEY,settings);const researchDir=join(data,'research');const buildsDir=join(researchDir,'builds');const exportsDir=join(researchDir,'figure-exports');const router=Router();
- router.get('/projects',(_req,res)=>res.json({projects:files.projects,defaultRoot}));router.post('/projects',(req,res)=>res.json(files.add(req.body.root)));
- router.delete('/projects/:id',(req,res)=>{const id=String(req.params.id||'');const removed=files.remove(id);if(!removed)return res.status(404).json({error:'项目不存在。'});agent.removeProject(id);terminal.removeProject(id);res.json({ok:true,removed,projects:files.projects});});
- router.post('/directories/pick-native',async(req,res)=>{try{const result=await nativePicker({initialPath:typeof req.body?.initialPath==='string'?req.body.initialPath:undefined,title:typeof req.body?.title==='string'?req.body.title:undefined});res.json(result);}catch(e){if(e instanceof NativePickerBusyError)return res.status(409).json({error:e.message,busy:true});return res.status(400).json({error:(e as Error).message});}});
- router.get('/model-config',(_req,res)=>res.json(agent.apiConfiguration()));router.post('/login/api',async(_req,res)=>{const r=await agent.loginApi();if(polishModel){try{await polishModel.loginApi();}catch{}}res.json(r);});
- router.get('/settings/model',(_req,res)=>res.json(settings.getPublic()));
- router.put('/settings/model',async(req,res)=>{const updated=settings.update(req.body||{});const status=await agent.status();res.json({settings:updated,status});});
- router.post('/settings/model/test',async(req,res)=>{const targetMode=req.body?.mode||settings.getInternal().mode;if(targetMode==='codex'){const started=Date.now();const st=await agent.codexStatus();const latencyMs=Date.now()-started;res.json({ok:st.available&&st.loggedIn,mode:'codex',latencyMs,message:st.loggedIn?`官方 Codex 连接正常（${st.mode}${st.version?' · '+st.version:''}）。`:st.available?`官方 Codex CLI 已就绪（${st.version||'已安装'}），但当前尚未登录，请点击获取官方登录链接或切换至自定义 API 模式。`:`未检测到官方 Codex：${st.message}`,status:st});return;}const result=await settings.testOpenAiCompatible(req.body||{});res.json({...result,mode:'openai-compatible'});});
- router.get('/places',async(_req,res)=>res.json(await directoryPlaces()));router.get('/browse',async(req,res)=>res.json(await browseDirectory(String(req.query.path||defaultRoot),String(req.query.q||''),Number(req.query.offset||0),Number(req.query.limit||100))));router.get('/tree',(req,res)=>res.json(files.tree(String(req.query.projectId),String(req.query.path||''))));router.get('/file',(req,res)=>res.json(files.read(String(req.query.projectId),String(req.query.path))));
- router.post('/file/preview',(req,res)=>res.json(files.propose(req.body.projectId,req.body.path,req.body.content,req.body.version)));router.post('/file/apply',(req,res)=>{const r=files.apply(req.body.id,req.body.confirm===true);hub.emit({type:'file-saved',projectId:req.body.projectId,path:r.path});res.json(r);});
- router.get('/events',(req,res)=>hub.connect(res,req.query.projectId?String(req.query.projectId):undefined,Number(req.headers['last-event-id']||req.query.after||0),req));
- router.get('/sessions',(req,res)=>res.json(agent.sessions.filter(s=>s.projectId===String(req.query.projectId))));router.post('/sessions',(req,res)=>res.json(agent.create(req.body.projectId,req.body.permission||'workspace-write')));router.put('/sessions/:id/permission',(req,res)=>res.json(agent.setPermission(String(req.params.id),req.body.permission)));router.get('/sessions/:id',(req,res)=>res.json({...agent.session(String(req.params.id)),approvals:[...agent.approvals.values()].filter(a=>a.sessionId===req.params.id).map(({requestId,method,...a})=>a)}));
- router.post('/sessions/:id/run',async(req,res)=>{await agent.run(String(req.params.id),req.body.text);res.json({ok:true});});router.post('/sessions/:id/cancel',async(req,res)=>{await agent.cancel(String(req.params.id));res.json({ok:true});});router.post('/approvals/:id',(req,res)=>{agent.approve(String(req.params.id),req.body.decision);res.json({ok:true});});
- router.get('/status',async(_req,res)=>res.json(await agent.status()));router.post('/login',async(_req,res)=>res.json(await agent.login()));router.get('/terminal',(req,res)=>res.json(terminal.list(String(req.query.projectId))));router.post('/terminal',(req,res)=>res.json(terminal.start(req.body.projectId,req.body.command)));router.post('/terminal/:id/cancel',(req,res)=>res.json(terminal.cancel(String(req.params.id))));
- router.get('/research/toolchain',async(_req,res)=>res.json(await detectToolchain()));
- router.post('/research/audit',async(req,res)=>{const project=files.project(String(req.body.projectId||''));res.json(await auditPaperProject(project.root,req.body.mainTex?String(req.body.mainTex):undefined));});
- router.post('/research/compile',async(req,res)=>{const project=files.project(String(req.body.projectId||''));res.json(await compileLatexIsolated(project.root,buildsDir,req.body.mainTex?String(req.body.mainTex):undefined));});
- router.get('/research/builds/:buildId/pdf',(req,res)=>{const {pdfPath,fileName}=resolveBuildPdf(buildsDir,String(req.params.buildId));res.setHeader('Content-Type','application/pdf');res.setHeader('Content-Disposition',`inline; filename="${fileName.replace(/"/g,'')}"`);res.setHeader('X-Content-Type-Options','nosniff');res.sendFile(pdfPath);});
- router.get('/research/figures',async(req,res)=>{const project=files.project(String(req.query.projectId||''));res.json(await listProjectFigures(project.root));});
- router.post('/research/figures/export',async(req,res)=>{const project=files.project(String(req.body.projectId||''));res.json(await exportMatlabFigures({projectRoot:project.root,files:req.body.files,template:req.body.template,heightIn:req.body.heightIn!==undefined?Number(req.body.heightIn):undefined,fontSize:req.body.fontSize!==undefined?Number(req.body.fontSize):undefined,lineWidth:req.body.lineWidth!==undefined?Number(req.body.lineWidth):undefined,exportsRoot:exportsDir}));});
- router.get('/research/exports/:jobId/file/:name',(req,res)=>{const target=resolveExportedFigure(exportsDir,String(req.params.jobId),String(req.params.name));res.setHeader('Content-Type','application/pdf');res.setHeader('Content-Disposition',`inline; filename="${String(req.params.name).replace(/"/g,'')}"`);res.setHeader('X-Content-Type-Options','nosniff');res.sendFile(target);});
- router.post('/research/replace-preview',(req,res)=>{const {text,from,to,scope}=req.body;if(typeof text!=='string')throw Error('缺少待替换文本。');res.json(replaceTex(text,from,to,scope));});
- router.post('/research/polish-preview',async(req,res)=>{if(!polishModel)throw Error('模型润色服务未初始化。');const {text,level}=req.body;if(typeof text!=='string'||!text.trim()||text.length>60000)throw Error('请输入 60000 字符内的待润色正文。');const locked=protectPolish(text);const instructions=level==='light'?'仅修正语法和拼写':level==='medium'?'修正语法、改善句子连贯性，不改变内容':'改善学术表达和段落衔接，不添加结论、数字、引用或技术假设';const prompt=`${instructions}。只输出原文的润色版本，无说明、无 Markdown 代码围栏。必须逐字保留每个 ⟦CFLOCK:n⟧，数量和顺序必须完全一致，保留所有原意和技术限定。\n原文：\n${locked.masked}`;const output=await polishModel.generate(prompt,()=>{});if(!output.trim())throw Error('模型未返回文本。');const restored=restorePolish(output,locked.values);res.json({text:restored,diff:diffLines(text,restored),lockedCount:locked.values.length});});
- return {router,files,hub,terminal,agent,close:()=>{terminal.close();agent.close();hub.close();}};
+import {LocalResearchDb} from './local-db.ts';
+import {AcronymService} from './acronyms.ts';
+import {KnowledgeStore, createKnowledgeModelRunner} from './knowledge.ts';
+import {SkillStore, type SkillLang} from './skills.ts';
+
+export type CreateIdeOptions = {
+  researchDataDir?: string;
+  sharedBuiltinBookDir?: string;
+};
+
+export function createIde(
+  data: string,
+  defaultRoot: string,
+  polishModel?: CodexAdapter,
+  modelSettings?: ModelSettingsStore,
+  nativePicker: NativePickRunner = pickNativeDirectory,
+  options?: CreateIdeOptions,
+) {
+  const files = new FileWorkspace(data);
+  const hub = new EventHub();
+  const terminal = new CommandTerminal(files, hub);
+  const settings = modelSettings || new ModelSettingsStore(data);
+  const researchDataRoot = options?.researchDataDir || data;
+  const db = new LocalResearchDb(researchDataRoot);
+  const modelRunner = createKnowledgeModelRunner(settings, polishModel);
+
+  const acronyms = new AcronymService(files);
+  const knowledge = new KnowledgeStore(
+    researchDataRoot,
+    modelRunner,
+    options?.sharedBuiltinBookDir,
+    db,
+  );
+  const skills = new SkillStore(researchDataRoot, modelRunner, db);
+
+  const researchContext: AgentResearchContextProvider = {
+    buildTurnContext: (userText: string) => {
+      const kCtx = knowledge.buildAgentKnowledgeContext(userText);
+      const sCtx = skills.buildAgentSkillsPromptBlock();
+      return {
+        knowledgeBlock: kCtx.promptBlock,
+        skillsBlock: sCtx.promptBlock,
+        mountedTopics: kCtx.mountedTopics,
+        knowledgeHitCount: kCtx.hits.length,
+        enabledSkills: sCtx.enabledSkills.map((s) => ({id: s.id, name: s.name})),
+      };
+    },
+  };
+
+  const agent = new CodexCodingAgent(
+    files,
+    hub,
+    new CodexTransport(defaultRoot),
+    () => process.env.OPENAI_API_KEY,
+    settings,
+    researchContext,
+  );
+
+  const uploadDoc = multer({
+    storage: multer.memoryStorage(),
+    limits: {fileSize: 25 * 1024 * 1024, files: 1},
+  });
+  const uploadSkill = multer({
+    storage: multer.memoryStorage(),
+    limits: {fileSize: 2 * 1024 * 1024, files: 1},
+  });
+
+  const router = Router();
+
+  const sendError = (res: any, e: unknown, fallbackStatus = 400) => {
+    const err = e as any;
+    const status = typeof err?.status === 'number' ? err.status : fallbackStatus;
+    res.status(status).json({
+      error: err?.message || '请求处理失败。',
+      code: err?.code,
+    });
+  };
+
+  // --- Projects & Directories ---
+  router.get('/projects', (_req, res) => res.json({projects: files.projects, defaultRoot}));
+  router.post('/projects', (req, res) => res.json(files.add(req.body.root)));
+  router.delete('/projects/:id', (req, res) => {
+    const id = String(req.params.id || '');
+    const removed = files.remove(id);
+    if (!removed) return res.status(404).json({error: '项目不存在。'});
+    agent.removeProject(id);
+    terminal.removeProject(id);
+    res.json({ok: true, removed, projects: files.projects});
+  });
+
+  router.post('/directories/pick-native', async (req, res) => {
+    try {
+      const result = await nativePicker({
+        initialPath: typeof req.body?.initialPath === 'string' ? req.body.initialPath : undefined,
+        title: typeof req.body?.title === 'string' ? req.body.title : undefined,
+      });
+      res.json(result);
+    } catch (e) {
+      if (e instanceof NativePickerBusyError) {
+        return res.status(409).json({error: e.message, busy: true});
+      }
+      return res.status(400).json({error: (e as Error).message});
+    }
+  });
+
+  // --- Model Settings & Status ---
+  router.get('/model-config', (_req, res) => res.json(agent.apiConfiguration()));
+  router.post('/login/api', async (_req, res) => {
+    const r = await agent.loginApi();
+    if (polishModel) {
+      try {
+        await polishModel.loginApi();
+      } catch {
+        // ignore secondary sync failure
+      }
+    }
+    res.json(r);
+  });
+  router.get('/settings/model', (_req, res) => res.json(settings.getPublic()));
+  router.put('/settings/model', async (req, res) => {
+    const updated = settings.update(req.body || {});
+    const status = await agent.status();
+    res.json({settings: updated, status});
+  });
+  router.post('/settings/model/test', async (req, res) => {
+    const targetMode = req.body?.mode || settings.getInternal().mode;
+    if (targetMode === 'codex') {
+      const started = Date.now();
+      const st = await agent.codexStatus();
+      const latencyMs = Date.now() - started;
+      res.json({
+        ok: st.available && st.loggedIn,
+        mode: 'codex',
+        latencyMs,
+        message: st.loggedIn
+          ? `官方 Codex 连接正常（${st.mode}${st.version ? ' · ' + st.version : ''}）。`
+          : st.available
+            ? `官方 Codex CLI 已就绪（${st.version || '已安装'}），但当前尚未登录，请点击获取官方登录链接或切换至自定义 API 模式。`
+            : `未检测到官方 Codex：${st.message}`,
+        status: st,
+      });
+      return;
+    }
+    const result = await settings.testOpenAiCompatible(req.body || {});
+    res.json({...result, mode: 'openai-compatible'});
+  });
+
+  // --- File Tree & Editor ---
+  router.get('/places', async (_req, res) => res.json(await directoryPlaces()));
+  router.get('/browse', async (req, res) =>
+    res.json(
+      await browseDirectory(
+        String(req.query.path || defaultRoot),
+        String(req.query.q || ''),
+        Number(req.query.offset || 0),
+        Number(req.query.limit || 100),
+      ),
+    ),
+  );
+  router.get('/tree', (req, res) =>
+    res.json(files.tree(String(req.query.projectId), String(req.query.path || ''))),
+  );
+  router.get('/file', (req, res) =>
+    res.json(files.read(String(req.query.projectId), String(req.query.path))),
+  );
+  router.post('/file/preview', (req, res) =>
+    res.json(files.propose(req.body.projectId, req.body.path, req.body.content, req.body.version)),
+  );
+  router.post('/file/apply', (req, res) => {
+    const r = files.apply(req.body.id, req.body.confirm === true);
+    hub.emit({type: 'file-saved', projectId: req.body.projectId, path: r.path});
+    res.json(r);
+  });
+
+  // --- SSE Events, Sessions, Approvals & Terminal ---
+  router.get('/events', (req, res) =>
+    hub.connect(
+      res,
+      req.query.projectId ? String(req.query.projectId) : undefined,
+      Number(req.headers['last-event-id'] || req.query.after || 0),
+      req,
+    ),
+  );
+  router.get('/sessions', (req, res) =>
+    res.json(agent.sessions.filter((s) => s.projectId === String(req.query.projectId))),
+  );
+  router.post('/sessions', (req, res) =>
+    res.json(agent.create(req.body.projectId, req.body.permission || 'workspace-write')),
+  );
+  router.put('/sessions/:id/permission', (req, res) =>
+    res.json(agent.setPermission(String(req.params.id), req.body.permission)),
+  );
+  router.get('/sessions/:id', (req, res) =>
+    res.json({
+      ...agent.session(String(req.params.id)),
+      approvals: [...agent.approvals.values()]
+        .filter((a) => a.sessionId === req.params.id)
+        .map(({requestId, method, ...a}) => a),
+    }),
+  );
+  router.post('/sessions/:id/run', async (req, res) => {
+    await agent.run(String(req.params.id), req.body.text);
+    res.json({ok: true});
+  });
+  router.post('/sessions/:id/cancel', async (req, res) => {
+    await agent.cancel(String(req.params.id));
+    res.json({ok: true});
+  });
+  router.post('/approvals/:id', (req, res) => {
+    agent.approve(String(req.params.id), req.body.decision);
+    res.json({ok: true});
+  });
+  router.get('/status', async (_req, res) => res.json(await agent.status()));
+  router.post('/login', async (_req, res) => res.json(await agent.login()));
+  router.get('/terminal', (req, res) => res.json(terminal.list(String(req.query.projectId))));
+  router.post('/terminal', (req, res) =>
+    res.json(terminal.start(req.body.projectId, req.body.command)),
+  );
+  router.post('/terminal/:id/cancel', (req, res) =>
+    res.json(terminal.cancel(String(req.params.id))),
+  );
+
+  // --- 1. TeX Acronym Scanner & Diff Fix ---
+  router.post('/acronyms/scan', (req, res) => {
+    try {
+      const report = acronyms.scanProject(
+        String(req.body?.projectId || ''),
+        req.body?.mainTex ? String(req.body.mainTex) : undefined,
+      );
+      res.json(report);
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.post('/acronyms/preview-fix', (req, res) => {
+    try {
+      const preview = acronyms.previewFix({
+        projectId: String(req.body?.projectId || ''),
+        fileVersions: req.body?.fileVersions || {},
+        fixes: Array.isArray(req.body?.fixes) ? req.body.fixes : [],
+      });
+      res.json(preview);
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.post('/acronyms/apply-fix', (req, res) => {
+    try {
+      const projectId = String(req.body?.projectId || '');
+      const result = acronyms.applyFix({
+        projectId,
+        proposalId: String(req.body?.proposalId || ''),
+        confirm: req.body?.confirm === true,
+      });
+      for (const f of result.updatedFiles) {
+        hub.emit({type: 'file-saved', projectId, path: f.file, source: 'acronyms'});
+      }
+      res.json(result);
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.post('/acronyms/revert', (req, res) => {
+    try {
+      const projectId = String(req.body?.projectId || '');
+      const result = acronyms.revertSnapshot({
+        projectId,
+        snapshotId: String(req.body?.snapshotId || ''),
+        confirm: req.body?.confirm === true,
+      });
+      for (const f of result.revertedFiles) {
+        hub.emit({type: 'file-saved', projectId, path: f.file, source: 'acronyms'});
+      }
+      res.json(result);
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  // --- 2. Cell-Free Monograph Knowledge Base & Subtopics ---
+  router.get('/knowledge/overview', (_req, res) => {
+    res.json(knowledge.getOverview());
+  });
+
+  router.put('/knowledge/mounted', (req, res) => {
+    try {
+      const topicIds = Array.isArray(req.body?.topicIds) ? req.body.topicIds : [];
+      const mountedTopicIds = knowledge.setMountedTopics(topicIds);
+      res.json({mountedTopicIds, overview: knowledge.getOverview()});
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.post('/knowledge/topics', (req, res) => {
+    try {
+      const topic = knowledge.createTopic({
+        name: String(req.body?.name || ''),
+        description: typeof req.body?.description === 'string' ? req.body.description : undefined,
+      });
+      res.json({topic, overview: knowledge.getOverview()});
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.delete('/knowledge/topics/:id', (req, res) => {
+    try {
+      knowledge.deleteTopic(String(req.params.id || ''));
+      res.json({ok: true, overview: knowledge.getOverview()});
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.post('/knowledge/builtin/bootstrap', async (req, res) => {
+    try {
+      const idx = await knowledge.bootstrapBuiltinBook({
+        forceRebuild: req.body?.forceRebuild === true,
+      });
+      res.json({
+        ok: true,
+        pageCount: idx.pageCount,
+        chunkCount: idx.chunks.length,
+        extractor: idx.extractor,
+        builtAt: idx.builtAt,
+        overview: knowledge.getOverview(),
+      });
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.post('/knowledge/search', (req, res) => {
+    try {
+      const result = knowledge.search({
+        query: String(req.body?.query || ''),
+        topicIds: Array.isArray(req.body?.topicIds) ? req.body.topicIds : undefined,
+        limit: typeof req.body?.limit === 'number' ? req.body.limit : 12,
+      });
+      res.json(result);
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.get('/knowledge/context', (req, res) => {
+    try {
+      const ctx = knowledge.getContext({
+        sourceId: String(req.query.sourceId || ''),
+        chunkId: req.query.chunkId ? String(req.query.chunkId) : undefined,
+        page: req.query.page !== undefined ? Number(req.query.page) : undefined,
+      });
+      res.json(ctx);
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.post('/knowledge/documents/import', uploadDoc.single('file'), async (req, res) => {
+    try {
+      let fileName = '';
+      let buffer: Buffer;
+      if (req.file) {
+        // Handle UTF-8 filenames uploaded by browsers
+        fileName = req.file.originalname || 'document.txt';
+        buffer = req.file.buffer;
+      } else if (typeof req.body?.content === 'string') {
+        fileName = String(req.body?.fileName || 'note.md');
+        buffer = Buffer.from(req.body.content, 'utf8');
+      } else {
+        throw Error('请上传 .pdf / .tex / .md / .txt 文件或提供文献正文内容。');
+      }
+
+      const doc = await knowledge.importDocument({
+        fileName,
+        buffer,
+        topicId: req.body?.topicId ? String(req.body.topicId) : undefined,
+        newTopicName: req.body?.newTopicName ? String(req.body.newTopicName) : undefined,
+        title: req.body?.title ? String(req.body.title) : undefined,
+      });
+      res.json({
+        document: {
+          id: doc.id,
+          topicId: doc.topicId,
+          title: doc.title,
+          fileName: doc.fileName,
+          fileType: doc.fileType,
+          charCount: doc.charCount,
+          pageCount: doc.pageCount,
+          rawChunkCount: doc.rawChunks.length,
+        },
+        overview: knowledge.getOverview(),
+      });
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.delete('/knowledge/documents/:id', (req, res) => {
+    try {
+      knowledge.deleteDocument(String(req.params.id || ''));
+      res.json({ok: true, overview: knowledge.getOverview()});
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.get('/knowledge/documents/:id/compile-estimate', async (req, res) => {
+    try {
+      const estimate = await knowledge.estimateCompilation(String(req.params.id || ''));
+      res.json(estimate);
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.post('/knowledge/documents/:id/compile', async (req, res) => {
+    try {
+      const job = await knowledge.startAiCompilation(String(req.params.id || ''), {
+        confirm: req.body?.confirm === true,
+      });
+      res.json(job);
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.get('/knowledge/compile-jobs/:jobId', (req, res) => {
+    try {
+      res.json(knowledge.getCompileJob(String(req.params.jobId || '')));
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.post('/knowledge/compile-jobs/:jobId/cancel', (req, res) => {
+    try {
+      res.json(knowledge.cancelCompileJob(String(req.params.jobId || '')));
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  // --- 3. Research SKILLs (Bilingual, Immutable Original) ---
+  router.get('/skills', (_req, res) => {
+    res.json({
+      skills: skills.list(),
+      storageEngine: skills.storageEngine,
+    });
+  });
+
+  router.post('/skills', uploadSkill.single('file'), (req, res) => {
+    try {
+      const content = req.file
+        ? req.file.buffer.toString('utf8')
+        : typeof req.body?.content === 'string'
+          ? req.body.content
+          : '';
+      const fileName = req.file?.originalname || req.body?.fileName;
+      const skill = skills.create({
+        name: typeof req.body?.name === 'string' ? req.body.name : undefined,
+        description: typeof req.body?.description === 'string' ? req.body.description : undefined,
+        content,
+        fileName: typeof fileName === 'string' ? fileName : undefined,
+        enabled:
+          req.body?.enabled !== undefined
+            ? req.body.enabled === true || req.body.enabled === 'true'
+            : true,
+      });
+      res.json({skill, skills: skills.list()});
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.put('/skills/:id/enabled', (req, res) => {
+    try {
+      const skill = skills.setEnabled(String(req.params.id || ''), req.body?.enabled === true);
+      res.json({skill, skills: skills.list()});
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.delete('/skills/:id', (req, res) => {
+    try {
+      skills.delete(String(req.params.id || ''));
+      res.json({ok: true, skills: skills.list()});
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.get('/skills/:id/translate-estimate', async (req, res) => {
+    try {
+      const targetLang = (req.query.targetLang === 'en' ? 'en' : 'zh') as SkillLang;
+      const estimate = await skills.estimateTranslation(String(req.params.id || ''), targetLang);
+      res.json(estimate);
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.post('/skills/:id/translate', async (req, res) => {
+    try {
+      const targetLang = String(req.body?.targetLang || '') as SkillLang;
+      const skill = await skills.translate(String(req.params.id || ''), targetLang, {
+        confirm: req.body?.confirm === true,
+        force: req.body?.force === true,
+      });
+      res.json({skill, skills: skills.list()});
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  return {
+    router,
+    files,
+    hub,
+    terminal,
+    agent,
+    acronyms,
+    knowledge,
+    skills,
+    db,
+    close: () => {
+      terminal.close();
+      agent.close();
+      knowledge.close();
+      skills.close();
+      db.close();
+      hub.close();
+    },
+  };
 }

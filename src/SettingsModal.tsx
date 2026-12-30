@@ -618,9 +618,6 @@ export default function SettingsModal({
                       />
                     </label>
                     <div className="settings-footer-bar">
-                      <a className="inline-ext-link" href="/?research=1" target="_blank" rel="noreferrer">
-                        打开知识库与领域问答页面 <ExternalLink size={14} />
-                      </a>
                       <button
                         type="button"
                         className="primary"
