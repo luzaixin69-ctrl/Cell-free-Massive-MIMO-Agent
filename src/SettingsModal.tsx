@@ -354,7 +354,7 @@ export default function SettingsModal({
                     <strong>当前激活：{model.mode}</strong>
                     <small>{model.message}</small>
                     {mode === 'openai-compatible' && model.providerMode === 'openai-compatible' && codex && (
-                      <small>官方 Codex · {codex.mode}。{login?.message} 如需使用，请选择并保存 Codex 模式。</small>
+                      <small>官方 Codex · {codex.mode}。{login?.message || codex.message} 如需使用，请选择并保存 Codex 模式。</small>
                     )}
                   </div>
                 </div>
@@ -372,7 +372,7 @@ export default function SettingsModal({
                     }}
                   >
                     <strong>Codex 本机订阅模式</strong>
-                    <small>使用官方 Codex CLI / ChatGPT 订阅，支持项目读写、命令执行与审批。</small>
+                    <small>使用本机 Codex 的官方 OpenAI 提供方，不更改 CLI 默认配置。</small>
                   </button>
                   <button
                     type="button"
@@ -396,11 +396,11 @@ export default function SettingsModal({
                   <div className="provider-box">
                     <div role="status">
                       <strong>官方 Codex · {codex?.mode ?? '正在检测'}</strong>
-                      <p>{codex?.message}</p>
+                      {login?.phase !== 'verifying' && login?.message !== codex?.message && <p>{codex?.message}</p>}
                       {codex?.version && <small>{codex.version}</small>}
                     </div>
                     {model.providerMode === 'openai-compatible' && (
-                      <small>当前仍使用自定义 API。授权后请点“保存并切换至 Codex 模式”，已保存的 API 配置会保留。</small>
+                      <small>当前仍使用自定义 API。{codex?.accountType === 'chatgpt' ? '已识别 ChatGPT，无需重复登录。' : '核实授权后'}请点“保存并切换至 Codex 模式”，已保存的 API 配置会保留。</small>
                     )}
                     {login && (
                       <div role="status" className={`tool-alert ${login.phase === 'confirmed' ? 'ok' : waiting ? '' : 'error'}`}>
@@ -420,8 +420,12 @@ export default function SettingsModal({
                             </>
                           )}
                           {!link && login.phase === 'pending' && <small>请继续在原授权页操作。若已关闭，请取消后重试。</small>}
-                          <button type="button" onClick={() => loginAction('cancel')}>取消授权</button>
+                          <button type="button" onClick={() => loginAction('cancel')}>
+                            {login.phase === 'verifying' ? '停止核实' : '取消授权'}
+                          </button>
                         </>
+                      ) : codex?.issue === 'providerMismatch' ? (
+                        <small>请先解决提供方不匹配，再点“重新核实授权”。</small>
                       ) : (
                         <>
                           <button type="button" disabled={!settings || busy} onClick={() => loginAction('chatgpt')}>
@@ -438,7 +442,7 @@ export default function SettingsModal({
                         </>
                       )}
                     </div>
-                    <small>请在本机浏览器打开官方链接。若回调失败，可尝试设备码。需 Codex 版本支持，并在 ChatGPT 安全设置中启用设备码登录，工作区账号需管理员允许。</small>
+                    <small>仅识别工作台的官方 Codex 连接。Orca 托管账号与系统登录可能不同。若浏览器回调失败，可尝试设备码，需 CLI 支持并在 ChatGPT 安全设置中启用，工作区账号需管理员允许。</small>
                   </div>
                 ) : (
                   <div className="provider-box">

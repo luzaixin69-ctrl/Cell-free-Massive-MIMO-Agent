@@ -12,6 +12,42 @@ type Attempt = {
 };
 
 const lifetime = 5 * 60_000;
+const verificationWindow = 10_000;
+
+// account/read is scoped to the active model provider. It is not equivalent to
+// the CLI's system-wide login status. Discard identity fields at the RPC boundary.
+export async function readOfficialAccount(transport: AgentTransport) {
+  const r = await transport.call('account/read', {refreshToken: false}).catch(() => undefined);
+  const requiresOpenaiAuth = typeof r?.requiresOpenaiAuth === 'boolean'
+    ? r.requiresOpenaiAuth as boolean : undefined;
+  const type = r?.account?.type;
+  const accountType: 'chatgpt' | 'apiKey' | undefined =
+    requiresOpenaiAuth === true && (type === 'chatgpt' || type === 'apiKey') ? type : undefined;
+  const planType: string | undefined = accountType === 'chatgpt' &&
+    typeof r.account.planType === 'string' && /^[a-z0-9_]{1,48}$/.test(r.account.planType)
+    ? r.account.planType : undefined;
+  const issue = !r ? 'readFailed'
+    : requiresOpenaiAuth === false ? 'providerMismatch'
+    : requiresOpenaiAuth === undefined || (!accountType && r.account !== null) ? 'unknownResponse'
+    : !accountType ? 'noAccount' : undefined;
+  const mode = accountType === 'chatgpt' ? 'ChatGPT · ' + (planType || '套餐未知')
+    : accountType === 'apiKey' ? 'Codex API key'
+    : issue === 'providerMismatch' ? '提供方不匹配'
+    : issue === 'noAccount' ? '未登录' : '无法核实';
+  const message = issue === 'providerMismatch'
+    ? '当前 Codex 提供方不使用 OpenAI 认证，无法核实 ChatGPT。请检查 CLI 是否允许使用官方 OpenAI 提供方，无需重复网页登录。'
+    : issue === 'readFailed' ? '无法读取官方 Codex 账号，请检查 CODEX_BIN 和本机服务连接后重新核实。'
+    : issue === 'unknownResponse' ? '无法识别账号响应，请核对 Codex CLI 版本并重新核实。'
+    : issue === 'noAccount' ? '工作台的官方 Codex 未识别到本机登录。请使用本页授权，或在启动服务的用户下检查 codex login status。'
+    : '已识别本机官方登录。模型权限和额度以实际发送任务时的结果为准。';
+  return {
+    available: issue !== 'readFailed' && issue !== 'unknownResponse',
+    loggedIn: !!accountType, accountType, requiresOpenaiAuth, issue, mode, message, planType,
+    providerMode: 'codex' as const, version: transport.version,
+  };
+}
+
+type Snapshot = Awaited<ReturnType<typeof readOfficialAccount>>;
 
 function officialLink(value: unknown) {
   if (typeof value !== 'string') throw Error();
@@ -28,7 +64,9 @@ export class CodexAccount {
   private attempt?: Attempt;
   private loginId?: string;
   private timer?: NodeJS.Timeout;
-  private reading?: Promise<any>;
+  private reading?: Promise<Snapshot>;
+  private retry?: NodeJS.Timeout;
+  private verificationError = '';
   private revision = 0;
 
   private invalidate() {
@@ -47,6 +85,7 @@ export class CodexAccount {
     }
     const early = this.starting = new Map<string, boolean>();
     this.attempt = undefined;
+    this.verificationError = '';
     this.invalidate();
     let loginId: string | undefined;
     try {
@@ -85,6 +124,7 @@ export class CodexAccount {
 
   private finish(phase: Phase, message: string) {
     clearTimeout(this.timer);
+    clearTimeout(this.retry);
     this.loginId = undefined;
     this.invalidate();
     this.attempt = {...this.attempt!, phase, message};
@@ -93,6 +133,10 @@ export class CodexAccount {
 
   private expire() {
     if (this.loginId && Date.now() >= this.attempt!.expiresAt) {
+      if (this.attempt?.phase === 'verifying') {
+        this.finish('failed', this.verificationError);
+        return;
+      }
       const id = this.loginId;
       this.finish('expired', '授权核实超时，已停止等待。请重新获取链接或设备码。');
       this.stopRemote(id);
@@ -103,8 +147,9 @@ export class CodexAccount {
     this.expire();
     if (!this.loginId || id !== this.attempt?.id) return false;
     const loginId = this.loginId;
+    const awaitingCallback = this.attempt.phase === 'pending';
     this.finish('canceled', '已取消本次授权等待。此操作不会退出已有账号。');
-    this.stopRemote(loginId);
+    if (awaitingCallback) this.stopRemote(loginId);
     return true;
   }
 
@@ -113,11 +158,26 @@ export class CodexAccount {
     if (!success) {
       this.finish('failed', '官方授权失败或已失效。请检查网络及账号权限后重试，或更换登录方式。');
     } else {
-      this.attempt = {...this.attempt, phase: 'verifying', message: '已收到授权回调，正在核实本机 ChatGPT 账号…'};
+      clearTimeout(this.timer);
+      this.verificationError = '已收到回调，但本机账号读取超时。请检查 Codex 服务连接并点击“重新核实授权”。';
+      this.attempt = {
+        ...this.attempt, phase: 'verifying', expiresAt: Date.now() + verificationWindow,
+        message: '已收到授权回调，正在核实本机 ChatGPT 账号（最多 10 秒）…',
+      };
+      this.timer = setTimeout(() => this.expire(), verificationWindow).unref();
       this.invalidate();
       this.changed();
+      void this.verify(this.attempt.id, 0);
+      return;
     }
     void this.status();
+  }
+
+  private async verify(id: string, index: number) {
+    await this.status();
+    if (this.attempt?.id !== id || this.attempt.phase !== 'verifying') return;
+    const delay = [250, 750, 1500, 2500, 3000][index];
+    if (delay) this.retry = setTimeout(() => void this.verify(id, index + 1), delay).unref();
   }
 
   receive(method: string, params: any) {
@@ -142,37 +202,42 @@ export class CodexAccount {
     // Readers share a request until a notification/start/cancel invalidates it.
     // A stale reply must never confirm a newer attempt, even for the same account.
     this.expire();
-    let account;
+    let snapshot: Snapshot;
     for (;;) {
       const revision = this.revision;
-      const read = this.reading ??= this.transport.call('account/read', {refreshToken: false})
-        .then(r => r?.account ?? null, () => undefined);
-      account = await read;
+      const read = this.reading ??= readOfficialAccount(this.transport);
+      snapshot = await read;
       this.expire();
       if (this.reading === read) this.reading = undefined;
       if (this.revision === revision) break;
     }
 
-    const chatgpt = account?.type === 'chatgpt';
-    const planType: string | undefined = chatgpt && typeof account.planType === 'string' && /^[a-z0-9_]{1,48}$/.test(account.planType)
-      ? account.planType : undefined;
-    const available = account !== undefined;
-    const loggedIn = chatgpt || ['apiKey', 'amazonBedrock', 'gcp'].includes(account?.type);
-    if (chatgpt && this.attempt?.phase === 'verifying') {
-      this.finish('confirmed', '本次 ChatGPT 授权已核实。');
+    const chatgpt = snapshot.accountType === 'chatgpt';
+    if (this.attempt?.phase === 'verifying') {
+      if (chatgpt) {
+        this.finish('confirmed', '本次 ChatGPT 授权已核实。');
+      } else if (snapshot.issue === 'providerMismatch' || snapshot.issue === 'unknownResponse') {
+        this.finish('failed', snapshot.message);
+      } else {
+        this.verificationError = snapshot.accountType === 'apiKey'
+          ? '本机仍使用 Codex API key，尚未切换到 ChatGPT。请确认登录方式并重新核实授权。'
+          : snapshot.issue === 'readFailed' ? snapshot.message
+          : '已收到回调，但官方提供方未返回账号。请在启动服务的用户下检查 codex login status，确认后点击“重新核实授权”。';
+      }
     }
-    if (!chatgpt && this.attempt?.phase === 'confirmed') this.attempt = undefined;
-    const mode = chatgpt ? 'ChatGPT · ' + (planType || '套餐未知')
-      : account?.type === 'apiKey' ? 'Codex API key'
-      : loggedIn ? 'Codex · ' + account.type : available ? '未登录' : '未接入';
-    return {
-      available, loggedIn, mode, planType, providerMode: 'codex' as const,
-      version: this.transport.version, login: this.attempt,
-      message: !available ? '无法读取官方 Codex 账号，请检查 CODEX_BIN 和 CLI 连接后重试。'
-        : loggedIn ? '本机已授权。模型权限和额度以实际发送任务时的结果为准。'
-        : '官方 Codex 已连接，本机尚未登录。仅在网页登录 ChatGPT 不会完成本机授权。',
-    };
+    // A later manual check may find a valid login after verification timed out.
+    // Clear the obsolete warning without attributing the account to that attempt.
+    if ((!chatgpt && this.attempt?.phase === 'confirmed') ||
+        (chatgpt && this.attempt?.phase === 'failed' && this.verificationError)) {
+      this.attempt = undefined;
+    }
+    return {...snapshot, login: this.attempt};
   }
 
-  close() { clearTimeout(this.timer); }
+  close() {
+    clearTimeout(this.timer);
+    clearTimeout(this.retry);
+    this.loginId = undefined;
+    this.attempt = undefined;
+  }
 }

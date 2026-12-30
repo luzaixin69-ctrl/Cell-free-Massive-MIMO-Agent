@@ -106,7 +106,7 @@ test('Unified provider mode syncs across CodexCodingAgent and CodexAdapter', asy
     const transport: AgentTransport = {
       version: 'fixture',
       async call(method) {
-        if (method === 'account/read') return {account: null};
+        if (method === 'account/read') return {account: null, requiresOpenaiAuth: true};
         return {};
       },
       respond() {},

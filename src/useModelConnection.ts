@@ -15,6 +15,8 @@ export type ModelStatus = {
   presetId?: string;
   codex?: CodexStatus;
   login?: CodexStatus['login'];
+  issue?: CodexStatus['issue'];
+  accountType?: CodexStatus['accountType'];
 };
 
 export function useModelConnection(settingsOpen: boolean) {

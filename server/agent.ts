@@ -4,6 +4,7 @@ import {existsSync, readFileSync, renameSync, rmSync, writeFileSync} from 'node:
 import {join, resolve, relative} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import type {ServerRequest, ThreadStartParams, TurnStartParams, ThreadItem} from './protocol.ts';
+import {officialProvider, officialServerArgs} from './protocol.ts';
 import {FileWorkspace, inside, safePath} from './files.ts';
 import {EventHub, type IdeEvent} from './events.ts';
 import {CodexAccount} from './codex-account.ts';
@@ -107,7 +108,7 @@ export class CodexTransport implements AgentTransport {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         rejectPromise(Error(`官方 Codex 请求超时：${method}，未自动重试。`));
-      }, 30000);
+      }, method === 'account/read' ? 5000 : 30000);
       this.pending.set(id, {resolve: resolvePromise, reject: rejectPromise, timer});
       try {
         this.send({id, method, params});
@@ -132,7 +133,7 @@ export class CodexTransport implements AgentTransport {
       } catch {
         throw Error('未找到官方 Codex，请配置后端 CODEX_BIN 或通过 start.ps1 启动。');
       }
-      this.proc = spawn(exe, ['app-server', '--listen', 'stdio://'], {
+      this.proc = spawn(exe, officialServerArgs, {
         cwd: this.cwd,
         windowsHide: true,
         stdio: 'pipe',
@@ -1093,6 +1094,7 @@ export class CodexCodingAgent implements CodingAgentAdapter {
           : text;
       if (!s.threadId) {
         const params: ThreadStartParams = {
+          modelProvider: officialProvider,
           model: process.env.RESEARCH_MODEL || undefined,
           cwd: p.root,
           sandbox: s.permission,
@@ -1114,6 +1116,7 @@ export class CodexCodingAgent implements CodingAgentAdapter {
         });
       } else if (!this.activeThreads.has(s.threadId)) {
         await this.transport.call('thread/resume', {
+          modelProvider: officialProvider,
           threadId: s.threadId,
           cwd: p.root,
           sandbox: s.permission,
@@ -1243,9 +1246,10 @@ export class CodexCodingAgent implements CodingAgentAdapter {
       return;
     }
     if (message.method === 'bridge/disconnected') {
+      this.activeThreads.clear();
       this.account.receive(message.method, message.params);
       for (const s of this.sessions) {
-        if (['running', 'canceling'].includes(s.status)) {
+        if (!this.apiAborts.has(s.id) && ['running', 'canceling'].includes(s.status)) {
           s.status = 'idle';
           this.event(s, {
             type: 'agent-error',

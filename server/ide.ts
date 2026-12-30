@@ -80,7 +80,7 @@ export function createIde(
   const agent = new CodexCodingAgent(
     files,
     hub,
-    new CodexTransport(defaultRoot),
+    polishModel?.transport ?? new CodexTransport(defaultRoot),
     () => process.env.OPENAI_API_KEY,
     settings,
     researchContext,
@@ -144,15 +144,7 @@ export function createIde(
   // --- Model Settings & Status ---
   router.get('/model-config', (_req, res) => res.json(agent.apiConfiguration()));
   router.post('/login/api', async (_req, res) => {
-    const r = await agent.loginApi();
-    if (polishModel) {
-      try {
-        await polishModel.loginApi();
-      } catch {
-        // ignore secondary sync failure
-      }
-    }
-    res.json(r);
+    res.json(await agent.loginApi());
   });
   router.get('/settings/model', (_req, res) => res.json(settings.getPublic()));
   router.put('/settings/model', async (req, res) => {
