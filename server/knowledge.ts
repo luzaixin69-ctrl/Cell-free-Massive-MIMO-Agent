@@ -15,8 +15,52 @@ import {PDFParse} from 'pdf-parse';
 import type {ModelAdapter} from './model.ts';
 import type {ModelSettingsStore} from './llm-settings.ts';
 import {LocalResearchDb} from './local-db.ts';
+import {
+  BUILTIN_TOPICS,
+  BUILTIN_SUBTOPIC_CARDS,
+  type RecommendedSource,
+  type BuiltinCard,
+  type KnowledgeTopic,
+} from './knowledge-catalog.ts';
 
-export type KnowledgeLayer = 'builtin-book' | 'builtin-card' | 'raw-text' | 'compiled-card';
+export {
+  BUILTIN_TOPICS,
+  BUILTIN_SUBTOPIC_CARDS,
+  type RecommendedSource,
+  type BuiltinCard,
+  type KnowledgeTopic,
+};
+
+export type KnowledgeLayer =
+  | 'builtin-book'
+  | 'builtin-card'
+  | 'raw-text'
+  | 'compiled-card'
+  | 'compiled-synthesis';
+
+export type SynthesisMode = 'comparative-synthesis' | 'method-benchmark' | 'survey-brief';
+
+export type SynthesisCard = {
+  id: string;
+  category: string;
+  title: string;
+  content: string;
+  sourceRefs?: string;
+};
+
+export type SynthesisSample = {
+  id: string;
+  topicId: string;
+  title: string;
+  mode: SynthesisMode;
+  sourceDocIds: string[];
+  sourceDocTitles: string[];
+  cards: SynthesisCard[];
+  createdAt: string;
+  model: string;
+  totalInputChars: number;
+  estimatedTokens: number;
+};
 
 export type BuiltinBookMeta = {
   id: 'cell-free-book';
@@ -42,33 +86,6 @@ export const CELL_FREE_BOOK_META: BuiltinBookMeta = {
     'https://raw.githubusercontent.com/emilbjornson/cell-free-book/main/cell-free-book.pdf',
   licenseNote:
     '免费作者版 PDF 来自官方 GitHub 仓库（配套 MATLAB 仿真代码采用 GPLv2 许可）。科研引用请注明原著书目与 DOI。',
-};
-
-export type RecommendedSource = {
-  id: string;
-  title: string;
-  authorsOrVenue: string;
-  note: string;
-  searchUrl: string;
-  status: 'not-imported';
-};
-
-export type BuiltinCard = {
-  id: string;
-  topicId: string;
-  title: string;
-  category: string;
-  content: string;
-  sourceLabel: string;
-};
-
-export type KnowledgeTopic = {
-  id: string;
-  name: string;
-  shortName: string;
-  description: string;
-  builtin: boolean;
-  recommendedSources: RecommendedSource[];
 };
 
 export type IndexedChunk = {
@@ -150,8 +167,12 @@ export type KnowledgeSearchHit = {
 
 export type CompileJob = {
   id: string;
+  kind?: 'single' | 'batch';
   docId: string;
+  docIds?: string[];
   docTitle: string;
+  targetTopicId?: string;
+  synthesisId?: string;
   status: 'running' | 'completed' | 'failed' | 'canceled';
   progress: number;
   stage: string;
@@ -167,192 +188,6 @@ type KnowledgeState = {
   mountedTopicIds: string[];
   customTopics: Array<{id: string; name: string; shortName: string; description: string}>;
 };
-
-const BUILTIN_TOPICS: KnowledgeTopic[] = [
-  {
-    id: 'cell-free-book',
-    name: '核心专著（Cell-Free Book）',
-    shortName: 'Cell-Free 核心专著',
-    description:
-      'Özlem Tuğfe Demir, Emil Björnson, Luca Sanguinetti 著《Foundations of User-Centric Cell-Free Massive MIMO》真实分页原文检索。',
-    builtin: true,
-    recommendedSources: [],
-  },
-  {
-    id: 'isac',
-    name: 'ISAC',
-    shortName: 'ISAC',
-    description: 'Cell-Free 通感一体化（Integrated Sensing and Communications）多站协同探测与波束设计。',
-    builtin: true,
-    recommendedSources: [
-      {
-        id: 'rec-isac-1',
-        title: 'Integrated Sensing and Communications in Cell-Free Massive MIMO（IEEE Xplore 检索方向）',
-        authorsOrVenue: 'IEEE JSAC / TWC / TCOM 公开文献',
-        note: '未入库：请从 IEEE Xplore 或 arXiv 下载目标论文 PDF 后导入本专题以启用原文分页检索。',
-        searchUrl: 'https://ieeexplore.ieee.org/search/searchresult.jsp?queryText=Cell-Free+Massive+MIMO+ISAC',
-        status: 'not-imported',
-      },
-      {
-        id: 'rec-isac-2',
-        title: 'Cell-Free ISAC 多基地感知与克拉美罗界（arXiv 预印本检索）',
-        authorsOrVenue: 'arXiv cs.IT / eess.SP',
-        note: '未入库：可下载开放获取预印本 PDF 并在此导入编译成结构化知识卡。',
-        searchUrl: 'https://arxiv.org/search/?query=cell-free+massive+MIMO+integrated+sensing&searchtype=all',
-        status: 'not-imported',
-      },
-    ],
-  },
-  {
-    id: 'swipt',
-    name: 'SWIPT',
-    shortName: 'SWIPT',
-    description: '无蜂窝无线携能通信（SWIPT）、功率分割/时间切换（PS/TS）与非线性整流能量收集模型。',
-    builtin: true,
-    recommendedSources: [
-      {
-        id: 'rec-swipt-1',
-        title: 'Cell-Free Massive MIMO with SWIPT（IEEE Xplore 检索方向）',
-        authorsOrVenue: 'IEEE TWC / TCOM / WCL',
-        note: '未入库：导入本地 PDF/TeX 论文后即可进行免费原文分页检索与可选 AI 知识卡编译。',
-        searchUrl: 'https://ieeexplore.ieee.org/search/searchresult.jsp?queryText=Cell-Free+Massive+MIMO+SWIPT',
-        status: 'not-imported',
-      },
-      {
-        id: 'rec-swipt-2',
-        title: 'Nonlinear Energy Harvesting & Power Splitting in Cell-Free SWIPT（arXiv 检索）',
-        authorsOrVenue: 'arXiv cs.IT / eess.SP',
-        note: '未入库：仅作公开来源引导，绝不伪造 DOI 或未读文献内容。',
-        searchUrl: 'https://arxiv.org/search/?query=cell-free+SWIPT+nonlinear+energy+harvesting&searchtype=all',
-        status: 'not-imported',
-      },
-    ],
-  },
-  {
-    id: 'ris-starris',
-    name: 'RIS / STAR-RIS',
-    shortName: 'RIS / STAR-RIS',
-    description: '可重构智能表面（RIS）与全空间透反射表面（STAR-RIS）辅助无蜂窝网络的级联信道与耦合相移。',
-    builtin: true,
-    recommendedSources: [
-      {
-        id: 'rec-ris-1',
-        title: 'STAR-RIS-Aided Cell-Free Massive MIMO（IEEE Xplore 检索方向）',
-        authorsOrVenue: 'IEEE TWC / TCOM / JSAC',
-        note: '未入库：建议重点导入涵盖透反射能量守恒与耦合相移约束（coupled phase shifts）的论文 PDF。',
-        searchUrl: 'https://ieeexplore.ieee.org/search/searchresult.jsp?queryText=STAR-RIS+Cell-Free+Massive+MIMO',
-        status: 'not-imported',
-      },
-      {
-        id: 'rec-ris-2',
-        title: 'RIS / Beyond-Diagonal RIS Assisted Cell-Free Systems（arXiv 检索）',
-        authorsOrVenue: 'arXiv cs.IT / eess.SP',
-        note: '未入库：导入 PDF 后可同时保留原文分页层与 AI 结构化知识卡层。',
-        searchUrl: 'https://arxiv.org/search/?query=STAR-RIS+cell-free+massive+MIMO&searchtype=all',
-        status: 'not-imported',
-      },
-    ],
-  },
-  {
-    id: 'ma',
-    name: 'MA（可移动天线）',
-    shortName: 'MA 可移动天线',
-    description: '可移动天线（Movable Antennas, MA）场响应信道模型、连续/离散位置优化与最小间距约束。',
-    builtin: true,
-    recommendedSources: [
-      {
-        id: 'rec-ma-1',
-        title: 'Movable Antenna Enhanced Wireless Communications（IEEE Xplore 检索方向）',
-        authorsOrVenue: 'IEEE TWC / WCL / JSAC',
-        note: '未入库：可导入场响应建模（field-response channel model）与 Cell-Free MA 论文 PDF。',
-        searchUrl: 'https://ieeexplore.ieee.org/search/searchresult.jsp?queryText=movable+antenna+cell-free+OR+field-response',
-        status: 'not-imported',
-      },
-      {
-        id: 'rec-ma-2',
-        title: 'Movable Antenna Array Optimization（arXiv 检索）',
-        authorsOrVenue: 'arXiv eess.SP / cs.IT',
-        note: '未入库：下载开放获取 PDF 导入后即可在对话中按专题精确召回。',
-        searchUrl: 'https://arxiv.org/search/?query=movable+antenna+wireless+communications&searchtype=all',
-        status: 'not-imported',
-      },
-    ],
-  },
-  {
-    id: 'fa',
-    name: 'FA（流体天线）',
-    shortName: 'FA 流体天线',
-    description: '流体天线系统（Fluid Antenna System, FAS）高密度端口选择、空间相关信道与多址接入。',
-    builtin: true,
-    recommendedSources: [
-      {
-        id: 'rec-fa-1',
-        title: 'Fluid Antenna Systems (FAS) & Cell-Free Networks（IEEE Xplore 检索方向）',
-        authorsOrVenue: 'IEEE TWC / WCL / Commun. Mag.',
-        note: '未入库：导入本地 PDF 后即可启用基于原文的精准问答与引用。',
-        searchUrl: 'https://ieeexplore.ieee.org/search/searchresult.jsp?queryText=fluid+antenna+system+cell-free',
-        status: 'not-imported',
-      },
-      {
-        id: 'rec-fa-2',
-        title: 'Fluid Antenna Multiple Access & Port Selection（arXiv 检索）',
-        authorsOrVenue: 'arXiv cs.IT / eess.SP',
-        note: '未入库：仅作公开文献检索入口。',
-        searchUrl: 'https://arxiv.org/search/?query=fluid+antenna+system&searchtype=all',
-        status: 'not-imported',
-      },
-    ],
-  },
-];
-
-// Concise, honest domain concept cards clearly tagged as built-in primer cards (NOT papers, zero fabricated DOIs).
-const BUILTIN_SUBTOPIC_CARDS: BuiltinCard[] = [
-  {
-    id: 'card-isac-1',
-    topicId: 'isac',
-    title: 'Cell-Free ISAC 核心建模要素（内置专题导览卡）',
-    category: '系统模型',
-    sourceLabel: '内置专题导览卡（概念整理，非原始论文）',
-    content:
-      'Cell-Free ISAC（通感一体化）利用分布式接入点（AP）在共享时频资源上同时服务通信用户（UE）并探测目标。常见架构包括多基地（multistatic）感知：部分 AP 发射通信与感知叠加波束，另一些 AP 作为感知接收端测量目标回波。核心性能指标通常在通信频谱效率（SE / SINR）与感知精度（如目标探测信噪比、角度/位置估计的克拉美罗界 CRB / CRLB 或虚警/检测概率）之间权衡，建模时需注意直达干扰（AP-to-AP self/clutter interference）与多站时间/相位同步假设。',
-  },
-  {
-    id: 'card-swipt-1',
-    topicId: 'swipt',
-    title: 'Cell-Free SWIPT 接收机架构与非线性整流建模（内置专题导览卡）',
-    category: '系统模型',
-    sourceLabel: '内置专题导览卡（概念整理，非原始论文）',
-    content:
-      '在无蜂窝 SWIPT（Simultaneous Wireless Information and Power Transfer）中，分布式 AP 缩短了能量传输距离，缓解了传统蜂窝网的远近效应。接收机常采用功率分割（Power Splitting, PS）或时间切换（Time Switching, TS）架构。由于射频整流电路在低输入功率存在开启死区、高输入功率存在饱和效应，学术建模常采用非线性整流模型（如基于 Sigmoid/Logistic 函数的非线性 EH 模型）替代理想线性模型，并可将最小采集能量约束等价转化为最小接收射频（RF）功率约束以方便波束优化。',
-  },
-  {
-    id: 'card-ris-1',
-    topicId: 'ris-starris',
-    title: 'RIS 与 STAR-RIS 物理耦合约束要点（内置专题导览卡）',
-    category: '核心假设',
-    sourceLabel: '内置专题导览卡（概念整理，非原始论文）',
-    content:
-      '常规反射式 RIS 仅覆盖表面同侧的半空间，而 STAR-RIS（Simultaneously Transmitting and Reflecting RIS）通过能量分割（ES）、模式切换（MS）或时间切换（TS）协议实现 360° 全空间覆盖。对于无源无损 STAR-RIS 单元 m，其透射幅度 β_m^t 与反射幅度 β_m^r 满足能量守恒 (β_m^t)^2 + (β_m^r)^2 = 1；在更符合无源电磁边界条件的物理耦合相移模型（coupled phase-shift model）下，透射与反射相位差需满足 cos(θ_m^t - θ_m^r) = 0（即相差 ±π/2），该非凸耦合约束通常需借助惩罚对偶分解（PDD）或交替优化处理。',
-  },
-  {
-    id: 'card-ma-1',
-    topicId: 'ma',
-    title: '可移动天线（MA）场响应信道与机械约束（内置专题导览卡）',
-    category: '系统模型',
-    sourceLabel: '内置专题导览卡（概念整理，非原始论文）',
-    content:
-      '可移动天线（Movable Antennas, MA）允许收发端天线单元在有限的一维导轨或二维区域内连续/离散调整物理位置，通过改变各多径分量的传播相位差主动重构信道增益与空间相关性。在远场平面波假设下，MA 信道常采用场响应模型（field-response channel model）：发射端位置矢量通过离去角（AoD）映射为发射场响应矢量，结合路径响应矩阵与接收场响应矢量构成位置相关的信道矩阵。优化问题必须显式满足移动区域边界约束及相邻天线单元间的最小互耦间距约束（通常 ≥ λ/2）。',
-  },
-  {
-    id: 'card-fa-1',
-    topicId: 'fa',
-    title: '流体天线（FA / FAS）端口选择与空间相关性（内置专题导览卡）',
-    category: '系统模型',
-    sourceLabel: '内置专题导览卡（概念整理，非原始论文）',
-    content:
-      '流体天线系统（Fluid Antenna System, FAS）在一维或二维预设孔径内提供大量高密度候选端口（N 个位置），通过快速切换至瞬时信号质量或干扰抑制最优的端口获取显著空间分集增益。与传统独立衰落假设不同，由于 FAS 端口间距远小于半波长，端口间的信道呈现出强空间相关性（常以 Jakes 模型中的零阶贝塞尔函数 J_0(·) 刻画），因此在性能分析与端口选择算法设计中必须准确刻画空间相关矩阵与有限 CSI 下的端口估计开销。',
-  },
-];
 
 // Bilingual wireless communications query expansion dictionary (strictly for search recall; never fabricates hits)
 const ZH_TO_EN_TERMS: Array<[RegExp, string[]]> = [
@@ -714,7 +549,10 @@ function formatCitationLabel(chunk: IndexedChunk): string {
     return [chunk.sourceTitle, secStr, pageStr].filter(Boolean).join(' · ');
   }
   if (chunk.layer === 'builtin-card') {
-    return `${chunk.sourceTitle}（内置导览卡）`;
+    return `${chunk.sourceTitle}（内置领域导览卡）`;
+  }
+  if (chunk.layer === 'compiled-synthesis') {
+    return `${chunk.sourceTitle} · 多文献汇总样本 [${chunk.cardCategory || '综合对比'}]`;
   }
   if (chunk.layer === 'compiled-card') {
     return `${chunk.sourceTitle} · AI 知识卡 [${chunk.cardCategory || '摘要'}]`;
@@ -807,12 +645,14 @@ export class KnowledgeStore {
   private baseDir: string;
   private builtinDir: string;
   private docsDir: string;
+  private synthesesDir: string;
   private statePath: string;
   private db: LocalResearchDb;
   private ownsDb: boolean;
   private state: KnowledgeState;
   private bookIndex: BuiltinBookIndex | null = null;
   private documents = new Map<string, ImportedDocument>();
+  private syntheses = new Map<string, SynthesisSample>();
   private jobs = new Map<string, {job: CompileJob; abort: AbortController}>();
   private persistedJobs: CompileJob[] = [];
   private bootstrapInFlight: Promise<BuiltinBookIndex> | null = null;
@@ -826,11 +666,13 @@ export class KnowledgeStore {
     this.baseDir = join(dataRoot, 'knowledge');
     this.builtinDir = sharedBuiltinDir || join(this.baseDir, 'builtin');
     this.docsDir = join(this.baseDir, 'documents');
+    this.synthesesDir = join(this.baseDir, 'syntheses');
     this.statePath = join(this.baseDir, 'state.json');
 
     mkdirSync(this.baseDir, {recursive: true});
     if (!sharedBuiltinDir) mkdirSync(this.builtinDir, {recursive: true});
     mkdirSync(this.docsDir, {recursive: true});
+    mkdirSync(this.synthesesDir, {recursive: true});
 
     if (sharedDb) {
       this.db = sharedDb;
@@ -844,6 +686,7 @@ export class KnowledgeStore {
     this.syncBuiltinCardsToDb();
     this.loadBookIndexFromDisk();
     this.loadDocumentsFromDisk();
+    this.loadSynthesesFromDisk();
     this.loadCompileJobsFromDb();
   }
 
@@ -886,12 +729,13 @@ export class KnowledgeStore {
       text: card.content,
     }));
     this.db.transaction((db) => {
-      db.prepare("DELETE FROM knowledge_chunks WHERE layer = 'builtin-card'").run();
+      // Idempotently replace ONLY built-in guide cards without EVER touching monograph pages, user docs, or syntheses
       if (this.db.ftsEnabled) {
-        for (const c of cards) {
-          db.prepare('DELETE FROM knowledge_chunks_fts WHERE chunk_id = ?').run(c.id);
-        }
+        db.prepare(
+          "DELETE FROM knowledge_chunks_fts WHERE chunk_id IN (SELECT id FROM knowledge_chunks WHERE layer = 'builtin-card')",
+        ).run();
       }
+      db.prepare("DELETE FROM knowledge_chunks WHERE layer = 'builtin-card'").run();
       this.insertChunksInTx(db, cards);
     });
   }
@@ -1188,6 +1032,132 @@ export class KnowledgeStore {
     writeFileSync(join(this.docsDir, `${doc.id}.json`), JSON.stringify(doc, null, 2), 'utf8');
   }
 
+  private loadSynthesesFromDisk() {
+    this.syntheses.clear();
+    if (this.db.available && this.db.raw) {
+      try {
+        const rows = this.db.raw
+          .prepare('SELECT * FROM knowledge_syntheses ORDER BY created_at DESC')
+          .all();
+        if (rows.length > 0) {
+          for (const r of rows) {
+            let sourceDocIds: string[] = [];
+            let sourceDocTitles: string[] = [];
+            let cards: SynthesisCard[] = [];
+            try {
+              sourceDocIds = JSON.parse(String(r.source_doc_ids_json || '[]'));
+              sourceDocTitles = JSON.parse(String(r.source_doc_titles_json || '[]'));
+              cards = JSON.parse(String(r.cards_json || '[]'));
+            } catch {
+              // ignore malformed json
+            }
+            const sample: SynthesisSample = {
+              id: String(r.id),
+              topicId: String(r.topic_id),
+              title: String(r.title),
+              mode: (r.mode || 'comparative-synthesis') as SynthesisMode,
+              sourceDocIds,
+              sourceDocTitles,
+              cards,
+              createdAt: String(r.created_at),
+              model: String(r.model || ''),
+              totalInputChars: Number(r.total_input_chars || 0),
+              estimatedTokens: Number(r.estimated_tokens || 0),
+            };
+            this.syntheses.set(sample.id, sample);
+          }
+          return;
+        }
+      } catch {
+        // table may not exist in an old fallback path
+      }
+    }
+
+    if (!existsSync(this.synthesesDir)) return;
+    for (const file of readdirSync(this.synthesesDir)) {
+      if (!file.endsWith('.json')) continue;
+      try {
+        const sample = JSON.parse(
+          readFileSync(join(this.synthesesDir, file), 'utf8'),
+        ) as SynthesisSample;
+        if (sample && sample.id) {
+          this.syntheses.set(sample.id, sample);
+          if (this.db.available) this.persistSynthesisToDb(sample);
+        }
+      } catch {
+        // skip corrupted file
+      }
+    }
+  }
+
+  private buildSynthesisChunks(sample: SynthesisSample): IndexedChunk[] {
+    const sourceList = sample.sourceDocTitles.join('、');
+    return sample.cards.map((card) => ({
+      id: `${sample.id}::synth::${card.id}`,
+      sourceId: sample.id,
+      sourceTitle: sample.title,
+      topicId: sample.topicId,
+      layer: 'compiled-synthesis',
+      cardCategory: card.category,
+      section: card.sourceRefs || sourceList,
+      text: `${card.title}\n${card.content}\n来源文献：${card.sourceRefs || sourceList}`,
+    }));
+  }
+
+  private persistSynthesisToDb(sample: SynthesisSample) {
+    if (!this.db.available) return;
+    const chunks = this.buildSynthesisChunks(sample);
+    this.db.transaction((db) => {
+      db.prepare(`
+        INSERT OR REPLACE INTO knowledge_syntheses (
+          id, topic_id, title, mode, source_doc_ids_json, source_doc_titles_json,
+          cards_json, created_at, model, total_input_chars, estimated_tokens
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        sample.id,
+        sample.topicId,
+        sample.title,
+        sample.mode,
+        JSON.stringify(sample.sourceDocIds),
+        JSON.stringify(sample.sourceDocTitles),
+        JSON.stringify(sample.cards),
+        sample.createdAt,
+        sample.model,
+        sample.totalInputChars,
+        sample.estimatedTokens,
+      );
+      this.deleteSourceChunksInTx(db, sample.id);
+      this.insertChunksInTx(db, chunks);
+    });
+  }
+
+  private saveSynthesis(sample: SynthesisSample) {
+    this.syntheses.set(sample.id, sample);
+    if (this.db.available) {
+      this.persistSynthesisToDb(sample);
+      return;
+    }
+    writeFileSync(
+      join(this.synthesesDir, `${sample.id}.json`),
+      JSON.stringify(sample, null, 2),
+      'utf8',
+    );
+  }
+
+  deleteSynthesis(synthesisId: string): {ok: true} {
+    if (!this.syntheses.has(synthesisId)) throw Error('多文献汇总样本不存在。');
+    this.syntheses.delete(synthesisId);
+    if (this.db.available) {
+      this.db.transaction((db) => {
+        this.deleteSourceChunksInTx(db, synthesisId);
+        db.prepare('DELETE FROM knowledge_syntheses WHERE id = ?').run(synthesisId);
+      });
+    }
+    const p = join(this.synthesesDir, `${synthesisId}.json`);
+    if (existsSync(p)) unlinkSync(p);
+    return {ok: true};
+  }
+
   private loadCompileJobsFromDb() {
     if (!this.db.available || !this.db.raw) return;
     const rows = this.db.raw
@@ -1242,6 +1212,7 @@ export class KnowledgeStore {
       indexedDocumentCount: number;
       indexedChunkCount: number;
       compiledCardCount: number;
+      synthesisCount: number;
       builtinCardCount: number;
       bookReady?: boolean;
     }
@@ -1258,12 +1229,17 @@ export class KnowledgeStore {
 
     return all.map((topic) => {
       const topicDocs = [...this.documents.values()].filter((d) => d.topicId === topic.id);
+      const topicSyntheses = [...this.syntheses.values()].filter((s) => s.topicId === topic.id);
       const builtinCards = BUILTIN_SUBTOPIC_CARDS.filter((c) => c.topicId === topic.id);
       let chunkCount = builtinCards.length;
       let compiledCardCount = 0;
       for (const d of topicDocs) {
-        chunkCount += d.rawChunks.length;
+        chunkCount += d.rawChunks.length + d.compiledCards.length;
         compiledCardCount += d.compiledCards.length;
+      }
+      for (const s of topicSyntheses) {
+        chunkCount += s.cards.length;
+        compiledCardCount += s.cards.length;
       }
       let docCount = topicDocs.length;
       let bookReady: boolean | undefined;
@@ -1280,6 +1256,7 @@ export class KnowledgeStore {
         indexedDocumentCount: docCount,
         indexedChunkCount: chunkCount,
         compiledCardCount,
+        synthesisCount: topicSyntheses.length,
         builtinCardCount: builtinCards.length,
         bookReady,
       };
@@ -1329,10 +1306,15 @@ export class KnowledgeStore {
       throw Error('未找到该自定义专题。');
     }
     this.state.mountedTopicIds = this.state.mountedTopicIds.filter((id) => id !== topicId);
-    // Remove documents under this custom topic
+    // Remove documents and syntheses under this custom topic
     for (const [docId, doc] of this.documents.entries()) {
       if (doc.topicId === topicId) {
         this.deleteDocument(docId);
+      }
+    }
+    for (const [synthId, sample] of this.syntheses.entries()) {
+      if (sample.topicId === topicId) {
+        this.deleteSynthesis(synthId);
       }
     }
     this.saveState();
@@ -1359,6 +1341,9 @@ export class KnowledgeStore {
         compiledModel: d.compiledModel,
         compiledCards: d.compiledCards,
       }));
+    const syntheses = [...this.syntheses.values()].sort((a, b) =>
+      b.createdAt.localeCompare(a.createdAt),
+    );
     const builtinBook = {
       meta: CELL_FREE_BOOK_META,
       pdfExists: existsSync(this.builtinPdfPath),
@@ -1379,6 +1364,7 @@ export class KnowledgeStore {
       mountedTopicIds: this.getMountedTopicIds(),
       builtinCards: BUILTIN_SUBTOPIC_CARDS,
       documents: docs,
+      syntheses,
       activeJobs: [...jobMap.values()].sort((a, b) => b.startedAt.localeCompare(a.startedAt)),
     };
   }
@@ -1562,6 +1548,11 @@ export class KnowledgeStore {
       }
     }
 
+    for (const sample of this.syntheses.values()) {
+      if (!allowed.has(sample.topicId)) continue;
+      out.push(...this.buildSynthesisChunks(sample));
+    }
+
     return out;
   }
 
@@ -1683,6 +1674,36 @@ export class KnowledgeStore {
         section: card.category,
         fullText: card.content,
         attribution: card.sourceLabel,
+      };
+    }
+
+    const synthesis = this.syntheses.get(sourceId);
+    if (synthesis) {
+      const cardId = chunkId && chunkId.includes('::synth::') ? chunkId.split('::synth::')[1] : undefined;
+      const targetCard = cardId
+        ? synthesis.cards.find((c) => c.id === cardId)
+        : synthesis.cards[0];
+      const bodyText = targetCard
+        ? `${targetCard.title}\n\n${targetCard.content}${
+            targetCard.sourceRefs ? `\n\n【来源溯源】${targetCard.sourceRefs}` : ''
+          }`
+        : synthesis.cards
+            .map(
+              (c) =>
+                `## [${c.category}] ${c.title}\n${c.content}${
+                  c.sourceRefs ? `\n来源：${c.sourceRefs}` : ''
+                }`,
+            )
+            .join('\n\n');
+      return {
+        sourceId: synthesis.id,
+        sourceTitle: synthesis.title,
+        layer: 'compiled-synthesis',
+        section: targetCard
+          ? `${targetCard.category}${targetCard.sourceRefs ? ' · ' + targetCard.sourceRefs : ''}`
+          : `多文献汇总（${synthesis.sourceDocTitles.length} 篇）`,
+        fullText: bodyText,
+        attribution: `多文献汇总知识样本（模型：${synthesis.model} · 综合来源：${synthesis.sourceDocTitles.join('、')}）`,
       };
     }
 
@@ -2013,6 +2034,256 @@ export class KnowledgeStore {
     }
   }
 
+  async estimateBatchCompilation(params: {
+    docIds: string[];
+    mode?: SynthesisMode;
+  }): Promise<{
+    docs: Array<{
+      docId: string;
+      title: string;
+      fileName: string;
+      charCount: number;
+      excerptChars: number;
+      pageCount?: number;
+    }>;
+    mode: SynthesisMode;
+    totalRawChars: number;
+    totalInputChars: number;
+    estimatedInputTokens: number;
+    estimatedOutputTokens: number;
+    estimatedTotalTokens: number;
+    modelReady: boolean;
+    modelLabel: string;
+    modelMessage: string;
+    warningText: string;
+  }> {
+    const uniqueIds = [...new Set((params.docIds || []).map(String).filter(Boolean))];
+    if (uniqueIds.length === 0) {
+      throw Error('请先勾选至少 1 篇已导入文献（推荐勾选 2–10 篇进行多文献综合汇总）。');
+    }
+    if (uniqueIds.length > 12) {
+      throw Error('单次多文献汇总最多支持同时选择 12 篇文献，请分批汇总。');
+    }
+    const mode: SynthesisMode = params.mode || 'comparative-synthesis';
+    const docs = uniqueIds.map((id) => this.getDocument(id));
+    const built = buildMultiDocExcerpt(docs);
+
+    const estimatedInputTokens = estimateTokenCount(built.combinedText) + 650;
+    const estimatedOutputTokens = Math.min(3600, 900 + docs.length * 320);
+    const estimatedTotalTokens = estimatedInputTokens + estimatedOutputTokens;
+
+    const modelState = this.modelRunner
+      ? await this.modelRunner.isReady()
+      : {ready: false, label: '未配置', message: '未初始化模型服务'};
+
+    return {
+      docs: built.perDoc,
+      mode,
+      totalRawChars: docs.reduce((sum, d) => sum + d.charCount, 0),
+      totalInputChars: built.combinedText.length,
+      estimatedInputTokens,
+      estimatedOutputTokens,
+      estimatedTotalTokens,
+      modelReady: modelState.ready,
+      modelLabel: modelState.label,
+      modelMessage: modelState.message,
+      warningText: `该操作将调用当前已配置的模型综合编译 ${docs.length} 篇文献并消耗 Token（预估输入约 ${estimatedInputTokens.toLocaleString()} Tokens，输出约 ${estimatedOutputTokens.toLocaleString()} Tokens，合计约 ${estimatedTotalTokens.toLocaleString()} Tokens）。`,
+    };
+  }
+
+  async startBatchCompilation(params: {
+    docIds: string[];
+    targetTopicId?: string;
+    newTopicName?: string;
+    sampleTitle?: string;
+    mode?: SynthesisMode;
+    confirm: boolean;
+  }): Promise<CompileJob> {
+    if (params?.confirm !== true) {
+      throw Error('多文献汇总编译将调用模型并消耗 Token，必须由用户显式确认后才能启动。');
+    }
+    const uniqueIds = [...new Set((params.docIds || []).map(String).filter(Boolean))];
+    if (uniqueIds.length === 0) {
+      throw Error('请至少勾选 1 篇已导入文献进行汇总编译。');
+    }
+    if (uniqueIds.length > 12) {
+      throw Error('单次多文献汇总最多支持同时选择 12 篇文献。');
+    }
+    const docs = uniqueIds.map((id) => this.getDocument(id));
+
+    if (!this.modelRunner) {
+      const err: any = Error('模型服务未初始化，请先前往「设置 -> 模型与 API」完成配置。');
+      err.code = 'MODEL_NOT_CONFIGURED';
+      throw err;
+    }
+    const ready = await this.modelRunner.isReady();
+    if (!ready.ready) {
+      const err: any = Error(
+        `当前尚未配置或登录模型，无法执行多文献汇总编译（${ready.message}）。请前往「设置 -> 模型与 API」完成配置。`,
+      );
+      err.code = 'MODEL_NOT_CONFIGURED';
+      throw err;
+    }
+
+    let targetTopicId = String(params.targetTopicId || '').trim();
+    if (params.newTopicName && params.newTopicName.trim()) {
+      const created = this.createTopic({
+        name: params.newTopicName.trim(),
+        description: `由 ${docs.length} 篇文献汇总编译生成的知识库专题`,
+      });
+      targetTopicId = created.id;
+    }
+    const validTopics = new Set(this.listTopics().map((t) => t.id));
+    if (!targetTopicId || !validTopics.has(targetTopicId)) {
+      targetTopicId = docs[0].topicId;
+    }
+
+    const mode: SynthesisMode = params.mode || 'comparative-synthesis';
+    const sampleTitle =
+      String(params.sampleTitle || '').trim().slice(0, 120) ||
+      `多文献汇总知识样本（${docs.length} 篇）`;
+    const built = buildMultiDocExcerpt(docs);
+    const estimatedInputTokens = estimateTokenCount(built.combinedText) + 650;
+    const estimatedOutputTokens = Math.min(3600, 900 + docs.length * 320);
+    const estimatedTotalTokens = estimatedInputTokens + estimatedOutputTokens;
+
+    const jobId = 'batch-compile-' + randomUUID().slice(0, 10);
+    const abort = new AbortController();
+    const job: CompileJob = {
+      id: jobId,
+      kind: 'batch',
+      docId: uniqueIds.join(','),
+      docIds: uniqueIds,
+      docTitle: sampleTitle,
+      targetTopicId,
+      status: 'running',
+      progress: 12,
+      stage: `正在整理 ${docs.length} 篇文献的原文分块与页码溯源…`,
+      estimatedChars: built.combinedText.length,
+      estimatedTokens: estimatedTotalTokens,
+      cardsCreated: 0,
+      startedAt: new Date().toISOString(),
+    };
+    this.jobs.set(jobId, {job, abort});
+    this.persistCompileJob({...job});
+
+    void this.runBatchCompileJob(
+      job,
+      docs,
+      targetTopicId,
+      sampleTitle,
+      mode,
+      built.combinedText,
+      ready.label,
+      estimatedTotalTokens,
+      abort.signal,
+    );
+    return {...job};
+  }
+
+  private async runBatchCompileJob(
+    job: CompileJob,
+    docs: ImportedDocument[],
+    targetTopicId: string,
+    sampleTitle: string,
+    mode: SynthesisMode,
+    combinedText: string,
+    modelLabel: string,
+    estimatedTokens: number,
+    signal: AbortSignal,
+  ) {
+    try {
+      if (signal.aborted) throw Error('已取消多文献汇总编译任务。');
+      job.progress = 35;
+      job.stage = `正在调用模型（${modelLabel}）综合对比 ${docs.length} 篇文献并提炼汇总样本…`;
+      this.persistCompileJob({...job});
+
+      const modeGuide =
+        mode === 'method-benchmark'
+          ? '重点横向对比各文献的优化建模、求解算法（如 WMMSE/FP/SCA/MM/SDR/AO/PDD）、复杂度与仿真基线。'
+          : mode === 'survey-brief'
+            ? '重点梳理各文献的研究脉络、共性结论、方法演进路线与尚未解决的开放研究空白。'
+            : '重点围绕「系统模型对比」「信道与CSI假设对比」「优化方法与算法对比」「关键公式与符号对照」「核心结论与研究空白」五个维度进行横向综合对比。';
+
+      const systemPrompt = [
+        '你是通信与信号处理领域的多文献知识库综合编译专家。',
+        '请严格仅依据提供的多篇文献原文摘录，生成高质量的多文献联合汇总知识样本卡片。',
+        modeGuide,
+        '【强制溯源规则】每条结论都必须明确标注对应的来源文献名称与页码/行号（例如：《论文A》p. 2；《论文B》L12-30），绝不编造任何原文未出现的公式、参数、数值或文献。',
+        '必须只输出一个合法 JSON 数组（不要输出额外寒暄），每个元素格式为：',
+        '[{"category":"系统模型对比|信道与CSI假设对比|优化方法与算法对比|关键公式与符号对照|核心结论与研究空白","title":"卡片标题","content":"详实准确的横向对比与综合结论（中文，保留英文术语和数学符号，并内嵌每条结论的来源文献与页码）","sourceRefs":"如 论文A (p. 1-2); 论文B (L1-24)"}]',
+        '请生成 4–6 张结构清晰、信息密度高的综合对比卡片。',
+      ].join('\n');
+
+      const docIndexList = docs
+        .map((d, i) => `${i + 1}. 《${d.title}》（文件：${d.fileName}，${d.charCount} 字）`)
+        .join('\n');
+      const userPrompt = `汇总样本名称：${sampleTitle}\n参与汇总的 ${docs.length} 篇文献清单：\n${docIndexList}\n\n以下是各篇文献带页码/行号标注的原文摘录：\n${combinedText}`;
+
+      const rawOutput = await this.modelRunner!.generate({
+        systemPrompt,
+        userPrompt,
+        signal,
+      });
+
+      if (signal.aborted) throw Error('已取消多文献汇总编译任务。');
+      job.progress = 85;
+      job.stage = '正在解析多文献汇总卡片并写入 SQLite FTS5 全文索引…';
+      this.persistCompileJob({...job});
+
+      const cards = parseSynthesisCards(
+        rawOutput,
+        sampleTitle,
+        docs.map((d) => d.title),
+      );
+      if (cards.length === 0) {
+        throw Error('模型未返回可解析的多文献汇总知识卡片内容。');
+      }
+
+      const sample: SynthesisSample = {
+        id: 'synth-' + randomUUID().slice(0, 10),
+        topicId: targetTopicId,
+        title: sampleTitle,
+        mode,
+        sourceDocIds: docs.map((d) => d.id),
+        sourceDocTitles: docs.map((d) => d.title),
+        cards,
+        createdAt: new Date().toISOString(),
+        model: modelLabel,
+        totalInputChars: combinedText.length,
+        estimatedTokens,
+      };
+      this.saveSynthesis(sample);
+
+      // Automatically mount the target topic so the new synthesis sample is immediately searchable & mountable in chat
+      if (!this.state.mountedTopicIds.includes(targetTopicId)) {
+        this.state.mountedTopicIds.push(targetTopicId);
+        this.saveState();
+      }
+
+      job.synthesisId = sample.id;
+      job.cardsCreated = cards.length;
+      job.progress = 100;
+      job.status = 'completed';
+      job.stage = `多文献汇总编译完成：已综合 ${docs.length} 篇文献生成 ${cards.length} 张汇总知识卡片并写入全文索引。`;
+      job.completedAt = new Date().toISOString();
+      this.persistCompileJob({...job});
+    } catch (e) {
+      if (signal.aborted || (e as Error).name === 'AbortError') {
+        job.status = 'canceled';
+        job.stage = '用户已取消多文献汇总编译任务，未修改原有知识库内容。';
+        job.completedAt = new Date().toISOString();
+        this.persistCompileJob({...job});
+      } else {
+        job.status = 'failed';
+        job.error = (e as Error).message || '多文献汇总编译失败';
+        job.stage = `多文献汇总编译失败：${job.error}`;
+        job.completedAt = new Date().toISOString();
+        this.persistCompileJob({...job});
+      }
+    }
+  }
+
   getCompileJob(jobId: string): CompileJob {
     const entry = this.jobs.get(jobId);
     if (entry) return {...entry.job};
@@ -2084,6 +2355,115 @@ export class KnowledgeStore {
       promptBlock: lines.join('\n'),
     };
   }
+}
+
+function buildMultiDocExcerpt(
+  docs: ImportedDocument[],
+  totalBudget = 24000,
+): {
+  combinedText: string;
+  perDoc: Array<{
+    docId: string;
+    title: string;
+    fileName: string;
+    charCount: number;
+    excerptChars: number;
+    pageCount?: number;
+  }>;
+} {
+  const perDocBudget = Math.max(2000, Math.min(8000, Math.floor(totalBudget / Math.max(1, docs.length))));
+  const sections: string[] = [];
+  const perDoc: Array<{
+    docId: string;
+    title: string;
+    fileName: string;
+    charCount: number;
+    excerptChars: number;
+    pageCount?: number;
+  }> = [];
+
+  for (let i = 0; i < docs.length; i++) {
+    const doc = docs[i];
+    const excerpt = buildCompileExcerpt(doc, perDocBudget);
+    perDoc.push({
+      docId: doc.id,
+      title: doc.title,
+      fileName: doc.fileName,
+      charCount: doc.charCount,
+      excerptChars: excerpt.length,
+      pageCount: doc.pageCount,
+    });
+    sections.push(
+      `=== 文献 ${i + 1}: 《${doc.title}》（文件：${doc.fileName}） ===\n${excerpt}`,
+    );
+  }
+  return {
+    combinedText: sections.join('\n\n'),
+    perDoc,
+  };
+}
+
+function parseSynthesisCards(
+  raw: string,
+  fallbackTitle: string,
+  sourceTitles: string[],
+): SynthesisCard[] {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return [];
+
+  const defaultRefs = sourceTitles.join('；');
+  const candidates: string[] = [];
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
+  if (fenced) candidates.push(fenced[1].trim());
+  const firstBracket = trimmed.indexOf('[');
+  const lastBracket = trimmed.lastIndexOf(']');
+  if (firstBracket >= 0 && lastBracket > firstBracket) {
+    candidates.push(trimmed.slice(firstBracket, lastBracket + 1));
+  }
+  candidates.push(trimmed);
+
+  for (const cand of candidates) {
+    try {
+      const parsed = JSON.parse(cand);
+      const arr = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.cards)
+          ? parsed.cards
+          : null;
+      if (arr && arr.length > 0) {
+        const cards: SynthesisCard[] = [];
+        for (let i = 0; i < arr.length; i++) {
+          const item = arr[i];
+          if (!item || typeof item !== 'object') continue;
+          const content = String(item.content || item.summary || '').trim();
+          if (!content) continue;
+          const refs = String(item.sourceRefs || item.sourcePages || item.sources || defaultRefs)
+            .trim()
+            .slice(0, 220);
+          cards.push({
+            id: `scard-${i + 1}-${randomUUID().slice(0, 6)}`,
+            category: String(item.category || '多文献综合对比').trim().slice(0, 40),
+            title: String(item.title || `${fallbackTitle} · 对比要点 ${i + 1}`).trim().slice(0, 120),
+            content,
+            sourceRefs: refs || defaultRefs,
+          });
+        }
+        if (cards.length > 0) return cards;
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+
+  return [
+    {
+      id: `scard-1-${randomUUID().slice(0, 6)}`,
+      category: '多文献综合对比',
+      title: `${fallbackTitle} · 汇总摘要`,
+      content: trimmed.slice(0, 4500),
+      sourceRefs: defaultRefs,
+    },
+  ];
 }
 
 function buildCompileExcerpt(doc: ImportedDocument, maxChars = 16000): string {

@@ -255,3 +255,74 @@ Later we write channel state information (CSI) again in the included file.
     f.cleanup();
   }
 });
+
+test('previewFix produces independent per-item word-level context cards and applyFix honors subset selection', () => {
+  const f = createTempFixture();
+  try {
+    const longParagraph =
+      'The integration of simultaneous wireless information and power transfer (SWIPT) and power splitting (PS) into cell-free massive MIMO networks has attracted considerable attention in recent years. ' +
+      'Specifically, Galappaththige investigated the rate-energy trade-off under power splitting protocols across distributed access points, while another study revisited simultaneous wireless information and power transfer (SWIPT) with nonlinear energy harvesters in dense deployments.';
+    const tex = `\\documentclass{IEEEtran}
+\\begin{document}
+\\begin{abstract}
+We study simultaneous wireless information and power transfer (SWIPT) and power splitting (PS).
+\\end{abstract}
+\\section{Introduction}
+${longParagraph}
+\\end{document}
+`;
+    writeFileSync(join(f.root, 'main.tex'), tex, 'utf8');
+    const files = new FileWorkspace(f.data);
+    const project = files.add(f.root);
+    const svc = new AcronymService(files);
+
+    const scan = svc.scanProject(project.id);
+    const fixables = scan.issues.filter((i) => i.fixable && i.fix);
+    assert.ok(fixables.length >= 2, `Expected >=2 fixable issues, got ${fixables.length}`);
+
+    const preview = svc.previewFix({
+      projectId: project.id,
+      fileVersions: scan.fileVersions,
+      fixes: fixables.map((i) => ({
+        issueId: i.id,
+        domain: i.domain,
+        kind: i.kind,
+        acronym: i.acronym,
+        fix: i.fix!,
+      })),
+    });
+
+    assert.equal(preview.items.length, fixables.length);
+    for (let idx = 0; idx < preview.items.length; idx++) {
+      const item = preview.items[idx];
+      assert.equal(item.index, idx + 1);
+      assert.ok(item.contextBefore.length <= 90, `contextBefore too long: ${item.contextBefore.length}`);
+      assert.ok(item.contextAfter.length <= 90, `contextAfter too long: ${item.contextAfter.length}`);
+      assert.ok(item.originalText.length > 0);
+      assert.ok(item.replacementText.length > 0);
+      assert.equal(item.domain, 'body');
+    }
+
+    // Apply ONLY the first item (simulating user unchecking the second item in preview UI)
+    const keepItem = preview.items[0];
+    const skipItem = preview.items[1];
+    const applied = svc.applyFix({
+      projectId: project.id,
+      proposalId: preview.proposalId,
+      confirm: true,
+      selectedIssueIds: [keepItem.issueId],
+    });
+    assert.deepEqual(applied.appliedIssueIds, [keepItem.issueId]);
+
+    const updated = readFileSync(join(f.root, 'main.tex'), 'utf8');
+    // The kept item was replaced, while the unchecked item's original phrase still remains in the file!
+    assert.ok(updated.includes(skipItem.originalText), 'Unchecked item should NOT have been modified');
+    assert.notEqual(updated, tex);
+
+    // Reverting restores exact original file
+    svc.revertSnapshot({projectId: project.id, snapshotId: applied.snapshotId, confirm: true});
+    assert.equal(readFileSync(join(f.root, 'main.tex'), 'utf8'), tex);
+  } finally {
+    f.cleanup();
+  }
+});

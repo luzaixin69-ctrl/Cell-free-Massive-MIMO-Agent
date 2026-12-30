@@ -1,13 +1,19 @@
-import {useEffect, useRef, useState} from 'react';
+import {useEffect, useMemo, useRef, useState} from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
+  Check,
   CheckCircle2,
+  Copy,
   Cpu,
+  Download,
+  Edit3,
   FileCode2,
+  Files,
   Languages,
   Loader2,
   Plus,
+  Search,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -24,6 +30,8 @@ export type ResearchSkill = {
   nameEn?: string;
   description: string;
   descriptionEn?: string;
+  category?: string;
+  tags?: string[];
   source: 'builtin' | 'user';
   sourceBadge: string;
   fileName?: string;
@@ -34,6 +42,8 @@ export type ResearchSkill = {
     zh?: {text: string; generatedAt: string; model: string; builtin?: boolean};
     en?: {text: string; generatedAt: string; model: string; builtin?: boolean};
   };
+  charCount?: number;
+  estimatedTokens?: number;
   createdAt: string;
   updatedAt: string;
 };
@@ -61,6 +71,19 @@ async function ideReq<T = any>(path: string, body?: unknown, method?: string): P
   return data;
 }
 
+function estimateTokensClient(text: string): number {
+  const cjk = (text.match(/[\u4e00-\u9fff]/g) || []).length;
+  const rest = Math.max(0, text.length - cjk);
+  return Math.max(1, Math.ceil(cjk * 1.4 + rest / 4));
+}
+
+function getDisplayedText(skill: ResearchSkill, viewMode: 'original' | 'zh' | 'en'): string | null {
+  if (viewMode === 'original') return skill.originalContent;
+  if (skill.translations[viewMode]?.text) return skill.translations[viewMode]!.text;
+  if (skill.originalLanguage === viewMode) return skill.originalContent;
+  return null;
+}
+
 export default function SkillsPanel({
   skills,
   onSkillsChange,
@@ -74,20 +97,76 @@ export default function SkillsPanel({
 }) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'original' | 'zh' | 'en'>('original');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState<string>('all');
+
   const [showImport, setShowImport] = useState(false);
   const [importName, setImportName] = useState('');
   const [importDesc, setImportDesc] = useState('');
+  const [importCategory, setImportCategory] = useState('自定义');
+  const [importTags, setImportTags] = useState('');
   const [importContent, setImportContent] = useState('');
   const [importFileName, setImportFileName] = useState('');
   const [importing, setImporting] = useState(false);
-  const [error, setError] = useState('');
 
+  // Edit mode for user skills
+  const [editing, setEditing] = useState(false);
+  const [editName, setEditName] = useState('');
+  const [editDesc, setEditDesc] = useState('');
+  const [editCategory, setEditCategory] = useState('自定义');
+  const [editTags, setEditTags] = useState('');
+  const [editContent, setEditContent] = useState('');
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [duplicating, setDuplicating] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  const [error, setError] = useState('');
   const [translateEst, setTranslateEst] = useState<TranslateEstimate | null>(null);
   const [translating, setTranslating] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const selectedSkill = skills.find((s) => s.id === selectedId) || null;
-  const enabledCount = skills.filter((s) => s.enabled).length;
+  const enabledSkills = useMemo(() => skills.filter((s) => s.enabled), [skills]);
+  const enabledCount = enabledSkills.length;
+  const enabledTotalTokens = useMemo(
+    () =>
+      enabledSkills.reduce(
+        (sum, s) => sum + (s.estimatedTokens ?? estimateTokensClient(s.originalContent)),
+        0,
+      ),
+    [enabledSkills],
+  );
+
+  const categoryOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const s of skills) {
+      if (s.category) set.add(s.category);
+    }
+    return ['all', 'enabled', ...set];
+  }, [skills]);
+
+  const filteredSkills = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return skills.filter((s) => {
+      if (categoryFilter === 'enabled' && !s.enabled) return false;
+      if (categoryFilter !== 'all' && categoryFilter !== 'enabled' && s.category !== categoryFilter) {
+        return false;
+      }
+      if (!q) return true;
+      const hay = [
+        s.name,
+        s.nameEn || '',
+        s.description,
+        s.descriptionEn || '',
+        s.category || '',
+        ...(s.tags || []),
+        s.sourceBadge,
+      ]
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [skills, searchQuery, categoryFilter]);
 
   useEffect(() => {
     if (skills.length === 0) {
@@ -119,6 +198,23 @@ export default function SkillsPanel({
     };
   }, [selectedSkill?.id, viewMode, selectedSkill?.updatedAt]);
 
+  const openSkillDetail = (skill: ResearchSkill) => {
+    setSelectedId(skill.id);
+    setViewMode('original');
+    setEditing(false);
+    setError('');
+  };
+
+  const startEditSkill = (skill: ResearchSkill) => {
+    setEditName(skill.name);
+    setEditDesc(skill.description);
+    setEditCategory(skill.category || '自定义');
+    setEditTags((skill.tags || []).join(', '));
+    setEditContent(skill.originalContent);
+    setEditing(true);
+    setError('');
+  };
+
   const toggleEnabled = async (skill: ResearchSkill) => {
     setError('');
     try {
@@ -148,11 +244,103 @@ export default function SkillsPanel({
         'DELETE',
       );
       onSkillsChange(res.skills);
-      if (selectedId === skill.id) setSelectedId(null);
+      if (selectedId === skill.id) {
+        setSelectedId(null);
+        setEditing(false);
+      }
       onNotify(`已删除自定义 SKILL「${skill.name}」。`);
     } catch (e) {
       setError((e as Error).message);
     }
+  };
+
+  const handleDuplicate = async (skill: ResearchSkill) => {
+    setDuplicating(true);
+    setError('');
+    try {
+      const res = await ideReq<{skill: ResearchSkill; skills: ResearchSkill[]}>(
+        `/skills/${encodeURIComponent(skill.id)}/duplicate`,
+        {},
+      );
+      onSkillsChange(res.skills);
+      setSelectedId(res.skill.id);
+      setViewMode('original');
+      setEditing(true);
+      setEditName(res.skill.name);
+      setEditDesc(res.skill.description);
+      setEditCategory(res.skill.category || '自定义');
+      setEditTags((res.skill.tags || []).join(', '));
+      setEditContent(res.skill.originalContent);
+      onNotify(`已复制「${skill.name}」为可编辑副本「${res.skill.name}」，可按课题组习惯自由微调。`);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setDuplicating(false);
+    }
+  };
+
+  const handleSaveEdit = async () => {
+    if (!selectedSkill) return;
+    if (!editName.trim() || !editContent.trim()) {
+      setError('SKILL 名称与正文内容不能为空。');
+      return;
+    }
+    setSavingEdit(true);
+    setError('');
+    try {
+      const res = await ideReq<{skill: ResearchSkill; skills: ResearchSkill[]}>(
+        `/skills/${encodeURIComponent(selectedSkill.id)}`,
+        {
+          name: editName.trim(),
+          description: editDesc.trim(),
+          category: editCategory.trim() || '自定义',
+          tags: editTags,
+          content: editContent,
+        },
+        'PUT',
+      );
+      onSkillsChange(res.skills);
+      setEditing(false);
+      setViewMode('original');
+      onNotify(`已保存对「${res.skill.name}」的修改。`);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const handleCopyDisplayed = async (skill: ResearchSkill) => {
+    const text = getDisplayedText(skill, viewMode);
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+      onNotify('已复制当前视图的 SKILL 正文到剪贴板。');
+    } catch {
+      setError('复制失败，请检查浏览器剪贴板权限。');
+    }
+  };
+
+  const handleExportMd = (skill: ResearchSkill) => {
+    const text = getDisplayedText(skill, viewMode) || skill.originalContent;
+    const suffix = viewMode === 'original' ? '' : `.${viewMode}`;
+    const safeBase = (skill.fileName || skill.name)
+      .replace(/\.md$/i, '')
+      .replace(/[\\/:*?"<>|]+/g, '_')
+      .slice(0, 80);
+    const fileName = `${safeBase}${suffix}.md`;
+    const blob = new Blob([text], {type: 'text/markdown;charset=utf-8'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    onNotify(`已导出 Markdown 文件：${fileName}`);
   };
 
   const handleFilePick = async (file: File | null) => {
@@ -180,6 +368,8 @@ export default function SkillsPanel({
       const res = await ideReq<{skill: ResearchSkill; skills: ResearchSkill[]}>('/skills', {
         name: importName.trim() || undefined,
         description: importDesc.trim() || undefined,
+        category: importCategory.trim() || '自定义',
+        tags: importTags || undefined,
         content: importContent,
         fileName: importFileName || undefined,
         enabled: true,
@@ -187,6 +377,8 @@ export default function SkillsPanel({
       onSkillsChange(res.skills);
       setImportName('');
       setImportDesc('');
+      setImportCategory('自定义');
+      setImportTags('');
       setImportContent('');
       setImportFileName('');
       if (fileRef.current) fileRef.current.value = '';
@@ -221,16 +413,19 @@ export default function SkillsPanel({
     }
   };
 
+  const displayedText = selectedSkill ? getDisplayedText(selectedSkill, viewMode) : null;
+
   return (
     <div className="research-panel-wrap">
       <div className="rp-header">
         <div className="rp-title-block">
           <div className="rp-title-row">
             <Sparkles size={16} />
-            <h3>科研 Skills（已启用 {enabledCount}）</h3>
+            <h3>科研 Skills（已启用 {enabledCount} / {skills.length}）</h3>
           </div>
           <p className="rp-subtitle">
-            启用的 SKILL 自动注入对话/写作/润色提示词；原文受保护绝不被翻译覆盖，且不授予任何宿主执行权限。
+            内置 5 套双语科研规范，支持按标签筛选、复制为可编辑副本与自定义微调；已启用项预估注入约{' '}
+            <b>{enabledTotalTokens.toLocaleString()}</b> Tokens，原文永不被翻译覆盖。
           </p>
         </div>
         <div className="rp-header-actions">
@@ -239,6 +434,7 @@ export default function SkillsPanel({
               type="button"
               onClick={() => {
                 setSelectedId(null);
+                setEditing(false);
                 setError('');
               }}
             >
@@ -255,7 +451,7 @@ export default function SkillsPanel({
               }}
             >
               <Plus size={14} />
-              <span>导入 SKILL</span>
+              <span>导入 / 新建 SKILL</span>
             </button>
           )}
         </div>
@@ -275,8 +471,8 @@ export default function SkillsPanel({
         <div className="rp-section-card">
           <div className="rp-section-head">
             <div>
-              <h4>导入自定义 SKILL（SKILL.md / .md / .txt 或直接粘贴）</h4>
-              <small>保存后原文永久锁定不可被翻译覆盖，可随时切换查看原文与双语译文。</small>
+              <h4>导入或新建自定义 SKILL（SKILL.md / .md / .txt）</h4>
+              <small>保存后原文永久锁定不可被翻译覆盖，随时可编辑、导出或按需生成双语译文。</small>
             </div>
             <button
               type="button"
@@ -302,7 +498,26 @@ export default function SkillsPanel({
               <input
                 value={importName}
                 onChange={(e) => setImportName(e.target.value)}
-                placeholder="例如：IEEE Response Letter 写作规范"
+                placeholder="例如：课题组 IEEE TWC 润色规范"
+              />
+            </label>
+            <label>
+              <span>分类</span>
+              <select value={importCategory} onChange={(e) => setImportCategory(e.target.value)}>
+                <option value="自定义">自定义</option>
+                <option value="写作润色">写作润色</option>
+                <option value="技术自查">技术自查</option>
+                <option value="审稿回复">审稿回复</option>
+                <option value="LaTeX 排版">LaTeX 排版</option>
+                <option value="仿真分析">仿真分析</option>
+              </select>
+            </label>
+            <label>
+              <span>适用场景标签（逗号分隔，可选）</span>
+              <input
+                value={importTags}
+                onChange={(e) => setImportTags(e.target.value)}
+                placeholder="例如：SWIPT, 公式检查, 审稿回复"
               />
             </label>
             <label className="full-span">
@@ -354,12 +569,24 @@ export default function SkillsPanel({
                 <span className={`rp-source-badge ${selectedSkill.source}`}>
                   {selectedSkill.sourceBadge}
                 </span>
+                {selectedSkill.category && (
+                  <span className="rp-hit-topic">{selectedSkill.category}</span>
+                )}
               </div>
               <p>
                 {viewMode === 'en' && selectedSkill.descriptionEn
                   ? selectedSkill.descriptionEn
                   : selectedSkill.description}
               </p>
+              {selectedSkill.tags && selectedSkill.tags.length > 0 && (
+                <div className="rp-tag-row">
+                  {selectedSkill.tags.map((tag) => (
+                    <span className="rp-skill-tag" key={tag}>
+                      #{tag}
+                    </span>
+                  ))}
+                </div>
+              )}
               <div className="rp-skill-submeta">
                 {selectedSkill.fileName && (
                   <span>
@@ -367,7 +594,19 @@ export default function SkillsPanel({
                   </span>
                 )}
                 <span>
-                  原文语言：{selectedSkill.originalLanguage === 'zh' ? '中文' : 'English'}
+                  原文：{selectedSkill.originalLanguage === 'zh' ? '中文' : 'English'}
+                </span>
+                <span>
+                  <Cpu size={12} /> 约{' '}
+                  <b>
+                    {(
+                      selectedSkill.estimatedTokens ??
+                      estimateTokensClient(selectedSkill.originalContent)
+                    ).toLocaleString()}
+                  </b>{' '}
+                  Tokens（
+                  {(selectedSkill.charCount ?? selectedSkill.originalContent.length).toLocaleString()}{' '}
+                  字）
                 </span>
               </div>
             </div>
@@ -381,6 +620,26 @@ export default function SkillsPanel({
                 <CheckCircle2 size={13} />
                 <span>{selectedSkill.enabled ? '已启用' : '未启用'}</span>
               </button>
+              <button
+                type="button"
+                className="rp-mini-btn accent"
+                disabled={duplicating}
+                onClick={() => void handleDuplicate(selectedSkill)}
+                title="克隆一份用户可自由编辑的副本，方便按课题组习惯微调"
+              >
+                {duplicating ? <Loader2 size={12} className="spin" /> : <Files size={12} />}
+                <span>复制为可编辑副本</span>
+              </button>
+              {selectedSkill.source === 'user' && !editing && (
+                <button
+                  type="button"
+                  className="rp-mini-btn"
+                  onClick={() => startEditSkill(selectedSkill)}
+                >
+                  <Edit3 size={12} />
+                  <span>编辑</span>
+                </button>
+              )}
               {selectedSkill.source === 'user' && (
                 <button
                   type="button"
@@ -393,197 +652,347 @@ export default function SkillsPanel({
             </div>
           </div>
 
-          {/* Original / 中文 / English 3-way switcher */}
-          <div className="rp-lang-bar">
-            <div className="rp-lang-label">
-              <Languages size={14} />
-              <span>语言视图</span>
-            </div>
-            <div className="rp-seg-group" role="tablist" aria-label="SKILL 语言切换">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={viewMode === 'original'}
-                className={viewMode === 'original' ? 'active' : ''}
-                onClick={() => setViewMode('original')}
-              >
-                原文
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={viewMode === 'zh'}
-                className={viewMode === 'zh' ? 'active' : ''}
-                onClick={() => setViewMode('zh')}
-              >
-                中文
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={viewMode === 'en'}
-                className={viewMode === 'en' ? 'active' : ''}
-                onClick={() => setViewMode('en')}
-              >
-                English
-              </button>
-            </div>
-            <span className="rp-original-guard">
-              <ShieldCheck size={12} /> 原文不可覆盖
-            </span>
-          </div>
-
-          <div className="rp-skill-body">
-            {viewMode === 'original' ? (
-              <>
-                <div className="rp-view-banner">
-                  当前显示：<strong>原文</strong>（受保护原始文本，任何翻译均单独缓存，绝不覆盖此内容）
+          {editing && selectedSkill.source === 'user' ? (
+            <div className="rp-section-card">
+              <div className="rp-section-head">
+                <div>
+                  <h4>编辑自定义 SKILL</h4>
+                  <small>保存后会更新原文正文并重新计算预估 Token 占用。</small>
                 </div>
-                <div className="rp-markdown-box">
-                  <MarkdownMessage text={selectedSkill.originalContent} />
-                </div>
-              </>
-            ) : selectedSkill.translations[viewMode]?.text ? (
-              <>
-                <div className="rp-view-banner">
-                  当前显示：<strong>{viewMode === 'zh' ? '中文版' : 'English'}</strong>（
-                  {selectedSkill.translations[viewMode]?.builtin
-                    ? '内置双语原稿'
-                    : `模型缓存译文 · ${selectedSkill.translations[viewMode]?.model}`}
-                  ，随时可切回「原文」）
-                </div>
-                <div className="rp-markdown-box">
-                  <MarkdownMessage text={selectedSkill.translations[viewMode]!.text} />
-                </div>
-              </>
-            ) : selectedSkill.originalLanguage === viewMode ? (
-              <>
-                <div className="rp-view-banner">
-                  当前显示：<strong>原文内容</strong>（该 SKILL 原文即为
-                  {viewMode === 'zh' ? '中文' : 'English'}）
-                </div>
-                <div className="rp-markdown-box">
-                  <MarkdownMessage text={selectedSkill.originalContent} />
-                </div>
-              </>
-            ) : (
-              <div className="rp-untranslated-box">
-                <Languages size={22} />
-                <h4>
-                  暂无{viewMode === 'zh' ? '中文' : 'English'}译文
-                </h4>
-                <p>
-                  该导入 SKILL 当前仅包含{selectedSkill.originalLanguage === 'zh' ? '中文' : '英文'}
-                  原文；系统绝不假装已翻译，也绝不会覆盖你的原文。
-                </p>
-                {translateEst && (
-                  <div className="rp-translate-est">
-                    <Cpu size={14} />
-                    <span>
-                      预估消耗：约 <b>{translateEst.estimatedTokens.toLocaleString()}</b> Tokens（
-                      {translateEst.charCount.toLocaleString()} 字符 · 模型：{translateEst.modelLabel}）
-                    </span>
-                  </div>
-                )}
-                {translateEst && !translateEst.modelReady ? (
-                  <div className="rp-alert error">
-                    <AlertTriangle size={14} />
-                    <span>{translateEst.modelMessage}</span>
-                    <button
-                      type="button"
-                      className="rp-mini-btn"
-                      onClick={onOpenModelSettings}
-                    >
-                      配置模型
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    className="primary"
-                    disabled={translating}
-                    onClick={() => void handleTranslate(viewMode)}
-                  >
-                    {translating ? (
-                      <Loader2 size={14} className="spin" />
-                    ) : (
-                      <Languages size={14} />
-                    )}
-                    <span>
-                      {translating
-                        ? '正在调用模型翻译并缓存…'
-                        : `调用当前模型翻译为${viewMode === 'zh' ? '中文' : 'English'}并缓存（消耗少量 Token）`}
-                    </span>
-                  </button>
-                )}
               </div>
-            )}
-          </div>
-        </div>
-      ) : (
-        <div className="rp-skill-list">
-          {skills.map((skill) => (
-            <article
-              key={skill.id}
-              className={`rp-skill-card ${skill.enabled ? 'is-enabled' : ''}`}
-            >
-              <div
-                className="rp-skill-card-main"
-                role="button"
-                tabIndex={0}
-                onClick={() => {
-                  setSelectedId(skill.id);
-                  setViewMode('original');
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    setSelectedId(skill.id);
-                    setViewMode('original');
-                  }
-                }}
-              >
-                <div className="rp-skill-title-row">
-                  <strong>{skill.name}</strong>
-                  <span className={`rp-source-badge ${skill.source}`}>{skill.sourceBadge}</span>
-                  {(skill.translations.zh || skill.originalLanguage === 'zh') &&
-                    (skill.translations.en || skill.originalLanguage === 'en') && (
-                      <span className="rp-bilingual-badge">中 / EN</span>
-                    )}
-                </div>
-                <p>{skill.description}</p>
+              <div className="rp-import-grid">
+                <label>
+                  <span>名称</span>
+                  <input value={editName} onChange={(e) => setEditName(e.target.value)} />
+                </label>
+                <label>
+                  <span>分类</span>
+                  <input value={editCategory} onChange={(e) => setEditCategory(e.target.value)} />
+                </label>
+                <label className="full-span">
+                  <span>适用场景标签（逗号分隔）</span>
+                  <input value={editTags} onChange={(e) => setEditTags(e.target.value)} />
+                </label>
+                <label className="full-span">
+                  <span>简要说明</span>
+                  <input value={editDesc} onChange={(e) => setEditDesc(e.target.value)} />
+                </label>
+                <label className="full-span">
+                  <span>SKILL 正文（Markdown）</span>
+                  <textarea
+                    className="rp-skill-textarea rp-skill-textarea-lg"
+                    value={editContent}
+                    onChange={(e) => setEditContent(e.target.value)}
+                  />
+                </label>
               </div>
-
-              <div className="rp-skill-card-actions">
+              <div className="rp-import-actions">
+                <button type="button" disabled={savingEdit} onClick={() => setEditing(false)}>
+                  取消编辑
+                </button>
                 <button
                   type="button"
-                  className={`rp-enable-pill ${skill.enabled ? 'on' : 'off'}`}
-                  onClick={() => void toggleEnabled(skill)}
-                  aria-pressed={skill.enabled}
+                  className="primary"
+                  disabled={savingEdit || !editName.trim() || !editContent.trim()}
+                  onClick={() => void handleSaveEdit()}
                 >
-                  {skill.enabled ? '已启用' : '启用'}
+                  {savingEdit ? <Loader2 size={14} className="spin" /> : <Check size={14} />}
+                  <span>保存修改</span>
                 </button>
-                {skill.source === 'user' && (
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* Original / 中文 / English 3-way switcher + Copy / Export actions */}
+              <div className="rp-lang-bar">
+                <div className="rp-lang-label">
+                  <Languages size={14} />
+                  <span>语言视图</span>
+                </div>
+                <div className="rp-seg-group" role="tablist" aria-label="SKILL 语言切换">
                   <button
                     type="button"
-                    className="rp-mini-btn danger"
-                    aria-label={`删除 SKILL ${skill.name}`}
-                    onClick={() => void deleteSkill(skill)}
+                    role="tab"
+                    aria-selected={viewMode === 'original'}
+                    className={viewMode === 'original' ? 'active' : ''}
+                    onClick={() => setViewMode('original')}
                   >
-                    <Trash2 size={12} />
+                    原文
                   </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={viewMode === 'zh'}
+                    className={viewMode === 'zh' ? 'active' : ''}
+                    onClick={() => setViewMode('zh')}
+                  >
+                    中文
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={viewMode === 'en'}
+                    className={viewMode === 'en' ? 'active' : ''}
+                    onClick={() => setViewMode('en')}
+                  >
+                    English
+                  </button>
+                </div>
+
+                <div className="rp-lang-tools">
+                  {displayedText && (
+                    <>
+                      <button
+                        type="button"
+                        className="rp-mini-btn"
+                        onClick={() => void handleCopyDisplayed(selectedSkill)}
+                        title="一键复制当前语言正文"
+                      >
+                        {copied ? <Check size={12} /> : <Copy size={12} />}
+                        <span>{copied ? '已复制' : '复制正文'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="rp-mini-btn"
+                        onClick={() => handleExportMd(selectedSkill)}
+                        title="导出当前语言正文为 .md 文件"
+                      >
+                        <Download size={12} />
+                        <span>导出 .md</span>
+                      </button>
+                    </>
+                  )}
+                  <span className="rp-original-guard">
+                    <ShieldCheck size={12} /> 原文不可覆盖
+                  </span>
+                </div>
+              </div>
+
+              <div className="rp-skill-body">
+                {viewMode === 'original' ? (
+                  <>
+                    <div className="rp-view-banner">
+                      当前显示：<strong>原文</strong>（受保护原始文本，任何翻译均单独缓存，绝不覆盖此内容）
+                    </div>
+                    <div className="rp-markdown-box">
+                      <MarkdownMessage text={selectedSkill.originalContent} />
+                    </div>
+                  </>
+                ) : selectedSkill.translations[viewMode]?.text ? (
+                  <>
+                    <div className="rp-view-banner">
+                      当前显示：<strong>{viewMode === 'zh' ? '中文版' : 'English'}</strong>（
+                      {selectedSkill.translations[viewMode]?.builtin
+                        ? '内置双语原稿'
+                        : `模型缓存译文 · ${selectedSkill.translations[viewMode]?.model}`}
+                      ，随时可切回「原文」）
+                    </div>
+                    <div className="rp-markdown-box">
+                      <MarkdownMessage text={selectedSkill.translations[viewMode]!.text} />
+                    </div>
+                  </>
+                ) : selectedSkill.originalLanguage === viewMode ? (
+                  <>
+                    <div className="rp-view-banner">
+                      当前显示：<strong>原文内容</strong>（该 SKILL 原文即为
+                      {viewMode === 'zh' ? '中文' : 'English'}）
+                    </div>
+                    <div className="rp-markdown-box">
+                      <MarkdownMessage text={selectedSkill.originalContent} />
+                    </div>
+                  </>
+                ) : (
+                  <div className="rp-untranslated-box">
+                    <Languages size={22} />
+                    <h4>暂无{viewMode === 'zh' ? '中文' : 'English'}译文</h4>
+                    <p>
+                      该导入 SKILL 当前仅包含
+                      {selectedSkill.originalLanguage === 'zh' ? '中文' : '英文'}
+                      原文；系统绝不假装已翻译，也绝不会覆盖你的原文。
+                    </p>
+                    {translateEst && (
+                      <div className="rp-translate-est">
+                        <Cpu size={14} />
+                        <span>
+                          预估消耗：约 <b>{translateEst.estimatedTokens.toLocaleString()}</b> Tokens（
+                          {translateEst.charCount.toLocaleString()} 字符 · 模型：{translateEst.modelLabel}）
+                        </span>
+                      </div>
+                    )}
+                    {translateEst && !translateEst.modelReady ? (
+                      <div className="rp-alert error">
+                        <AlertTriangle size={14} />
+                        <span>{translateEst.modelMessage}</span>
+                        <button
+                          type="button"
+                          className="rp-mini-btn"
+                          onClick={onOpenModelSettings}
+                        >
+                          配置模型
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="primary"
+                        disabled={translating}
+                        onClick={() => void handleTranslate(viewMode)}
+                      >
+                        {translating ? (
+                          <Loader2 size={14} className="spin" />
+                        ) : (
+                          <Languages size={14} />
+                        )}
+                        <span>
+                          {translating
+                            ? '正在调用模型翻译并缓存…'
+                            : `调用当前模型翻译为${viewMode === 'zh' ? '中文' : 'English'}并缓存（消耗少量 Token）`}
+                        </span>
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
-            </article>
-          ))}
-
-          <div className="rp-security-footer">
-            <ShieldCheck size={14} />
-            <span>
-              安全边界：所有 SKILL 仅作为文本写作与审查规范注入提示词，绝不授予额外系统权限、绝不绕过只读模式与人工审批。
-            </span>
-          </div>
+            </>
+          )}
         </div>
+      ) : (
+        <>
+          {/* Search & Category Filter */}
+          <div className="rp-skill-filter-wrap">
+            <div className="rp-search-bar rp-search-compact">
+              <Search size={14} className="rp-search-icon" />
+              <input
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="搜索 SKILL 名称、场景标签或关键词…"
+                aria-label="搜索 SKILL"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  className="icon-inline-clear"
+                  onClick={() => setSearchQuery('')}
+                  aria-label="清空搜索"
+                >
+                  <X size={13} />
+                </button>
+              )}
+            </div>
+            <div className="rp-seg-group rp-cat-pills">
+              {categoryOptions.map((cat) => (
+                <button
+                  type="button"
+                  key={cat}
+                  className={categoryFilter === cat ? 'active' : ''}
+                  onClick={() => setCategoryFilter(cat)}
+                >
+                  {cat === 'all' ? `全部 (${skills.length})` : cat === 'enabled' ? `已启用 (${enabledCount})` : cat}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="rp-skill-list">
+            {filteredSkills.length === 0 ? (
+              <div className="rp-empty-card">
+                <Search size={16} />
+                <div>
+                  <strong>未找到匹配的 SKILL</strong>
+                  <p>尝试清空关键词或切换全部分类，也可点击右上角新建课题组专属 SKILL。</p>
+                </div>
+              </div>
+            ) : (
+              filteredSkills.map((skill) => {
+                const chars = skill.charCount ?? skill.originalContent.length;
+                const tokens = skill.estimatedTokens ?? estimateTokensClient(skill.originalContent);
+                return (
+                  <article
+                    key={skill.id}
+                    className={`rp-skill-card ${skill.enabled ? 'is-enabled' : ''}`}
+                  >
+                    <div
+                      className="rp-skill-card-main"
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => openSkillDetail(skill)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          openSkillDetail(skill);
+                        }
+                      }}
+                    >
+                      <div className="rp-skill-title-row">
+                        <strong>{skill.name}</strong>
+                        <span className={`rp-source-badge ${skill.source}`}>
+                          {skill.sourceBadge}
+                        </span>
+                        {skill.category && (
+                          <span className="rp-hit-topic">{skill.category}</span>
+                        )}
+                        {(skill.translations.zh || skill.originalLanguage === 'zh') &&
+                          (skill.translations.en || skill.originalLanguage === 'en') && (
+                            <span className="rp-bilingual-badge">中 / EN</span>
+                          )}
+                      </div>
+                      <p>{skill.description}</p>
+                      <div className="rp-skill-card-meta">
+                        <div className="rp-tag-row">
+                          {(skill.tags || []).map((tag) => (
+                            <span className="rp-skill-tag" key={tag}>
+                              #{tag}
+                            </span>
+                          ))}
+                        </div>
+                        <span className="rp-token-badge">
+                          <Cpu size={11} /> ~{tokens.toLocaleString()} tok · {chars.toLocaleString()} 字
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="rp-skill-card-actions">
+                      <button
+                        type="button"
+                        className={`rp-enable-pill ${skill.enabled ? 'on' : 'off'}`}
+                        onClick={() => void toggleEnabled(skill)}
+                        aria-pressed={skill.enabled}
+                      >
+                        {skill.enabled ? '已启用' : '启用'}
+                      </button>
+                      <button
+                        type="button"
+                        className="rp-mini-btn"
+                        title="复制为可编辑副本"
+                        aria-label={`复制 SKILL ${skill.name} 为可编辑副本`}
+                        onClick={() => void handleDuplicate(skill)}
+                      >
+                        <Files size={12} />
+                      </button>
+                      {skill.source === 'user' && (
+                        <button
+                          type="button"
+                          className="rp-mini-btn danger"
+                          aria-label={`删除 SKILL ${skill.name}`}
+                          onClick={() => void deleteSkill(skill)}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      )}
+                    </div>
+                  </article>
+                );
+              })
+            )}
+
+            <div className="rp-security-footer">
+              <ShieldCheck size={14} />
+              <span>
+                安全边界：所有 SKILL 仅作为文本写作与审查规范注入提示词，绝不授予额外系统权限、绝不绕过只读模式与人工审批。
+              </span>
+            </div>
+          </div>
+        </>
       )}
     </div>
   );

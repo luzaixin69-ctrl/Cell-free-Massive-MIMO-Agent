@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   ExternalLink,
   FileCheck2,
   FileDiff,
@@ -71,9 +73,28 @@ export type AcronymScanReport = {
   scannedAt: string;
 };
 
+type AcronymFixPreviewItem = {
+  index: number;
+  issueId: string;
+  file: string;
+  line: number;
+  col: number;
+  domain?: AcronymDomain;
+  kind?: AcronymIssueKind;
+  acronym?: string;
+  description: string;
+  originalText: string;
+  replacementText: string;
+  contextBefore: string;
+  contextAfter: string;
+  startOffset: number;
+  endOffset: number;
+};
+
 type AcronymFixPreview = {
   proposalId: string;
   projectId: string;
+  items: AcronymFixPreviewItem[];
   files: Array<{
     file: string;
     beforeVersion: string;
@@ -97,7 +118,7 @@ async function ideJson<T = any>(path: string, body?: unknown): Promise<T> {
   return data;
 }
 
-function kindLabel(kind: AcronymIssueKind): string {
+function kindLabel(kind?: AcronymIssueKind): string {
   switch (kind) {
     case 'repeated_expansion':
       return '同域重复展开';
@@ -105,6 +126,8 @@ function kindLabel(kind: AcronymIssueKind): string {
       return '先用/未定义';
     case 'ambiguous_expansion':
       return '候选同缩写多义';
+    default:
+      return '缩写修复';
   }
 }
 
@@ -152,12 +175,15 @@ export default function AcronymsPanel({
   const [scanning, setScanning] = useState(false);
   const [previewing, setPreviewing] = useState(false);
   const [applying, setApplying] = useState(false);
+  const [applyingItemId, setApplyingItemId] = useState<string | null>(null);
   const [reverting, setReverting] = useState(false);
   const [error, setError] = useState('');
   const [domainFilter, setDomainFilter] = useState<'all' | AcronymDomain>('all');
   const [kindFilter, setKindFilter] = useState<'all' | AcronymIssueKind>('all');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [preview, setPreview] = useState<AcronymFixPreview | null>(null);
+  const [previewSelectedIds, setPreviewSelectedIds] = useState<Set<string>>(new Set());
+  const [showRawUnifiedDiff, setShowRawUnifiedDiff] = useState(false);
   const [lastSnapshot, setLastSnapshot] = useState<{id: string; files: string[]} | null>(null);
   const [showDefs, setShowDefs] = useState(false);
 
@@ -166,10 +192,10 @@ export default function AcronymsPanel({
     setScanning(true);
     setError('');
     setPreview(null);
+    setShowRawUnifiedDiff(false);
     try {
       const next = await ideJson<AcronymScanReport>('/acronyms/scan', {projectId});
       onReportChange(next);
-      // Pre-select all fixable issues by default for quick 1-click diff preview
       setSelectedIds(new Set(next.issues.filter((i) => i.fixable).map((i) => i.id)));
       onNotify(
         `TeX 缩写扫描完成：共扫描 ${next.scannedFiles.length} 个文件，识别 ${next.definitions.length} 个定义，发现 ${next.summary.total} 处问题（${next.summary.fixable} 处可一键修复）。`,
@@ -204,11 +230,27 @@ export default function AcronymsPanel({
     });
   };
 
-  const handlePreviewDiff = async () => {
+  const togglePreviewSelect = (id: string) => {
+    setPreviewSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handlePreviewDiff = async (overrideIds?: string[]) => {
     if (!report || !projectId) return;
+    const idSet = overrideIds ? new Set(overrideIds) : selectedIds;
     const chosen = report.issues
-      .filter((i) => selectedIds.has(i.id) && i.fixable && i.fix)
-      .map((i) => ({issueId: i.id, fix: i.fix!}));
+      .filter((i) => idSet.has(i.id) && i.fixable && i.fix)
+      .map((i) => ({
+        issueId: i.id,
+        domain: i.domain,
+        kind: i.kind,
+        acronym: i.acronym,
+        fix: i.fix!,
+      }));
     if (chosen.length === 0) {
       setError('请先勾选至少一条支持一键修复的缩写问题。');
       return;
@@ -222,6 +264,8 @@ export default function AcronymsPanel({
         fixes: chosen,
       });
       setPreview(res);
+      setPreviewSelectedIds(new Set(res.items.map((item) => item.issueId)));
+      setShowRawUnifiedDiff(false);
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -229,33 +273,45 @@ export default function AcronymsPanel({
     }
   };
 
-  const handleApplyFix = async () => {
+  const handleApplyFix = async (specificIssueIds?: string[]) => {
     if (!preview || !projectId) return;
+    const targetIds = specificIssueIds ?? [...previewSelectedIds];
+    if (targetIds.length === 0) {
+      setError('请至少勾选一项需要应用的修复。');
+      return;
+    }
     setApplying(true);
+    if (specificIssueIds && specificIssueIds.length === 1) {
+      setApplyingItemId(specificIssueIds[0]);
+    }
     setError('');
     try {
       const res = await ideJson<{
         ok: true;
         snapshotId: string;
+        appliedIssueIds: string[];
         updatedFiles: Array<{file: string; version: string}>;
       }>('/acronyms/apply-fix', {
         projectId,
         proposalId: preview.proposalId,
         confirm: true,
+        selectedIssueIds: targetIds,
       });
       setLastSnapshot({
         id: res.snapshotId,
         files: res.updatedFiles.map((f) => f.file),
       });
       setPreview(null);
+      setShowRawUnifiedDiff(false);
       onNotify(
-        `已安全写回 ${res.updatedFiles.length} 个 TeX 文件并自动备份快照（可随时撤销）。`,
+        `已安全应用 ${res.appliedIssueIds.length} 项修复（涉及 ${res.updatedFiles.length} 个 TeX 文件），并自动备份快照可随时撤销。`,
       );
       await runScan();
     } catch (e) {
       setError((e as Error).message);
     } finally {
       setApplying(false);
+      setApplyingItemId(null);
     }
   };
 
@@ -282,6 +338,11 @@ export default function AcronymsPanel({
     }
   };
 
+  const previewTotalCount = preview?.items.length || 0;
+  const previewSelectedCount = preview
+    ? preview.items.filter((item) => previewSelectedIds.has(item.issueId)).length
+    : 0;
+
   return (
     <div className="research-panel-wrap">
       <div className="rp-header">
@@ -291,7 +352,7 @@ export default function AcronymsPanel({
             <h3>TeX 缩写检查与一键修复</h3>
           </div>
           <p className="rp-subtitle">
-            摘要域与正文域独立检查；跳过注释、数学环境与宏命令，所有修改须先红绿 diff 预览并由你确认后才写盘。
+            摘要域与正文域独立检查；逐条精简上下文与词级红绿高亮预览，支持取消勾选单项或单独应用，写盘前校验哈希并备份快照。
           </p>
         </div>
         <div className="rp-header-actions">
@@ -414,7 +475,7 @@ export default function AcronymsPanel({
                 <div className="rp-diff-title">
                   <FileDiff size={15} />
                   <strong>
-                    修改差异预览（涉及 {preview.files.length} 个文件，应用 {preview.appliedIssueIds.length} 项修复）
+                    逐条修改预览（共 {previewTotalCount} 项修复 · 涉及 {preview.files.length} 个文件）
                   </strong>
                 </div>
                 <button
@@ -427,22 +488,150 @@ export default function AcronymsPanel({
                 </button>
               </div>
               <p className="rp-diff-note">
-                写盘前会校验文件哈希防止覆盖外部修改，并自动将原文件备份到应用快照目录以便随时撤销。
+                每张卡片仅展示改动前后约 1 句上下文并精准标出被替换词；可取消勾选不想改的项，或点击单张卡片的「仅应用此项」。写盘前会校验文件哈希并自动备份快照。
               </p>
-              <div className="rp-diff-files">
-                {preview.files.map((f) => (
-                  <div className="rp-diff-file" key={f.file}>
-                    <div className="rp-diff-file-bar">
-                      <code>{f.file}</code>
-                      <span>
-                        {f.editCount} 处修改 · <em className="stat-add">+{f.addedLines}</em>{' '}
-                        <em className="stat-del">-{f.removedLines}</em>
-                      </span>
-                    </div>
-                    <DiffLinesView diff={f.unifiedDiff} />
-                  </div>
-                ))}
+
+              <div className="rp-preview-toolbar">
+                <div className="rp-batch-left">
+                  <button
+                    type="button"
+                    className="rp-mini-btn"
+                    onClick={() =>
+                      setPreviewSelectedIds(new Set(preview.items.map((item) => item.issueId)))
+                    }
+                  >
+                    全选 ({previewTotalCount})
+                  </button>
+                  <button
+                    type="button"
+                    className="rp-mini-btn"
+                    onClick={() => setPreviewSelectedIds(new Set())}
+                  >
+                    清空
+                  </button>
+                </div>
+                <span className="rp-preview-counter">
+                  已选 <b>{previewSelectedCount}</b> / {previewTotalCount} 项
+                </span>
               </div>
+
+              <div className="rp-preview-item-list">
+                {preview.items.map((item) => {
+                  const checked = previewSelectedIds.has(item.issueId);
+                  const isApplyingThis = applying && applyingItemId === item.issueId;
+                  return (
+                    <article
+                      key={item.issueId}
+                      className={`rp-preview-card ${checked ? 'is-checked' : 'is-unchecked'}`}
+                    >
+                      <div className="rp-preview-card-head">
+                        <label className="rp-preview-card-check">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={applying}
+                            onChange={() => togglePreviewSelect(item.issueId)}
+                          />
+                          <span className="rp-preview-num">#{item.index}</span>
+                          <span className="rp-preview-loc">
+                            {item.file} 第 {item.line} 行
+                          </span>
+                          {item.domain && (
+                            <span className={`rp-domain-pill ${item.domain}`}>
+                              {item.domain === 'abstract' ? '摘要域' : '正文域'}
+                            </span>
+                          )}
+                          {item.kind && (
+                            <span className={`rp-kind-pill ${item.kind}`}>
+                              {kindLabel(item.kind)}
+                            </span>
+                          )}
+                          {item.acronym && <strong className="rp-acr-tag">{item.acronym}</strong>}
+                        </label>
+
+                        <div className="rp-preview-card-actions">
+                          <button
+                            type="button"
+                            className="rp-mini-btn"
+                            onClick={() => onJumpToLocation(item.file, item.line)}
+                            title={`跳转到编辑器 ${item.file} 第 ${item.line} 行`}
+                          >
+                            <ExternalLink size={12} />
+                            <span>定位到编辑器</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="rp-mini-btn accent"
+                            disabled={applying}
+                            onClick={() => void handleApplyFix([item.issueId])}
+                            title="只写回这一项修改并备份快照"
+                          >
+                            {isApplyingThis ? (
+                              <Loader2 size={12} className="spin" />
+                            ) : (
+                              <Check size={12} />
+                            )}
+                            <span>仅应用此项</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="rp-preview-desc">{item.description}</div>
+
+                      <div className="rp-word-diff-box" aria-label={`第 ${item.index} 项词级对比`}>
+                        <div className="rp-word-diff-row is-before">
+                          <span className="rp-word-diff-label">修改前</span>
+                          <code className="rp-word-diff-text">
+                            <span className="rp-ctx-text">{item.contextBefore}</span>
+                            <del className="rp-word-del">{item.originalText}</del>
+                            <span className="rp-ctx-text">{item.contextAfter}</span>
+                          </code>
+                        </div>
+                        <div className="rp-word-diff-row is-after">
+                          <span className="rp-word-diff-label">修改后</span>
+                          <code className="rp-word-diff-text">
+                            <span className="rp-ctx-text">{item.contextBefore}</span>
+                            <ins className="rp-word-ins">{item.replacementText}</ins>
+                            <span className="rp-ctx-text">{item.contextAfter}</span>
+                          </code>
+                        </div>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+
+              <div className="rp-raw-diff-toggle">
+                <button
+                  type="button"
+                  className="rp-link-btn rp-raw-diff-btn"
+                  aria-expanded={showRawUnifiedDiff}
+                  onClick={() => setShowRawUnifiedDiff((v) => !v)}
+                >
+                  {showRawUnifiedDiff ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                  <span>
+                    {showRawUnifiedDiff ? '收起原始完整 Diff' : '查看原始完整 Diff'}
+                    （{preview.files.length} 个文件）
+                  </span>
+                </button>
+                {showRawUnifiedDiff && (
+                  <div className="rp-diff-files">
+                    {preview.files.map((f) => (
+                      <div className="rp-diff-file" key={f.file}>
+                        <div className="rp-diff-file-bar">
+                          <code>{f.file}</code>
+                          <span>
+                            {f.editCount} 处修改 · <em className="stat-add">+{f.addedLines}</em>{' '}
+                            <em className="stat-del">-{f.removedLines}</em>
+                          </span>
+                        </div>
+                        <DiffLinesView diff={f.unifiedDiff} />
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
               <div className="rp-diff-actions">
                 <button
                   type="button"
@@ -454,11 +643,17 @@ export default function AcronymsPanel({
                 <button
                   type="button"
                   className="primary"
-                  disabled={applying}
+                  disabled={applying || previewSelectedCount === 0}
                   onClick={() => void handleApplyFix()}
                 >
-                  {applying ? <Loader2 size={14} className="spin" /> : <Check size={14} />}
-                  <span>确认差异并写回文件</span>
+                  {applying && !applyingItemId ? (
+                    <Loader2 size={14} className="spin" />
+                  ) : (
+                    <Check size={14} />
+                  )}
+                  <span>
+                    确认并应用已选 {previewSelectedCount} / {previewTotalCount} 项
+                  </span>
                 </button>
               </div>
             </div>
@@ -523,7 +718,7 @@ export default function AcronymsPanel({
                     onClick={() => void handlePreviewDiff()}
                   >
                     {previewing ? <Loader2 size={14} className="spin" /> : <FileDiff size={14} />}
-                    <span>生成红绿 Diff 预览 ({selectedIds.size})</span>
+                    <span>逐条预览修改 ({selectedIds.size})</span>
                   </button>
                 </div>
               )}

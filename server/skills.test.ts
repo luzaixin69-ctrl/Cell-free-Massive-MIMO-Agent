@@ -64,12 +64,29 @@ test('built-in bilingual skills, user import, toggle, delete, SQLite persistence
   try {
     assert.equal(store.storageEngine, 'sqlite');
 
-    // 1. Built-in 2 skills have explicit sample badge and complete zh/en bilingual text
+    // 1. Built-in 5 skills have explicit sample badge, tags, token estimate, and complete zh/en bilingual text
     const initial = store.list();
-    assert.equal(initial.length, 2);
+    assert.equal(initial.length, 5);
     assert.ok(initial.every((s) => s.source === 'builtin' && s.sourceBadge === '内置自编示例'));
     assert.ok(initial.every((s) => Boolean(s.translations.zh?.text) && Boolean(s.translations.en?.text)));
+    assert.ok(initial.every((s) => Array.isArray(s.tags) && s.tags.length >= 2 && s.estimatedTokens > 0));
     assert.throws(() => store.delete(initial[0].id), /不支持删除/);
+    assert.throws(() => store.update(initial[0].id, {name: 'Hacked'}), /复制为可编辑副本/);
+
+    // 1b. Duplicate built-in SKILL into editable user copy and edit it
+    const cloned = store.duplicate(initial[2].id);
+    assert.equal(cloned.source, 'user');
+    assert.equal(cloned.sourceBadge, '基于内置副本');
+    assert.equal(cloned.enabled, true);
+    const edited = store.update(cloned.id, {
+      name: '课题组定制 Rebuttal SKILL',
+      tags: ['审稿回复', '课题组定制'],
+      content: cloned.originalContent + '\n\n## 补充规则\n- 所有改动用蓝色字体高亮。',
+    });
+    assert.equal(edited.name, '课题组定制 Rebuttal SKILL');
+    assert.ok(edited.tags.includes('课题组定制'));
+    assert.ok(edited.originalContent.includes('蓝色字体高亮'));
+    store.delete(cloned.id);
 
     // 2. Import custom English SKILL.md
     const rawOriginal = `---
@@ -161,6 +178,93 @@ Always quote the reviewer comment verbatim and highlight exact revision lines.
   } finally {
     store.close();
     await new Promise<void>((res) => mockServer.close(() => res()));
+    tmp.cleanup();
+  }
+});
+
+test('smoothly upgrades legacy SQLite skills table without losing user custom skills or enabled flags', async () => {
+  const tmp = tempDir('skills-legacy-');
+  const {createRequire} = await import('node:module');
+  const req = createRequire(import.meta.url);
+  const {DatabaseSync} = req('node:sqlite');
+  const dbPath = join(tmp.dir, 'research-workbench.db');
+  const legacyDb = new DatabaseSync(dbPath);
+  // Create old schema WITHOUT tags_json / category columns and ONLY 2 built-in rows + 1 user row
+  legacyDb.exec(`
+    CREATE TABLE skills (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      name_en TEXT,
+      description TEXT NOT NULL,
+      description_en TEXT,
+      source TEXT NOT NULL,
+      source_badge TEXT NOT NULL,
+      file_name TEXT,
+      enabled INTEGER NOT NULL,
+      original_language TEXT NOT NULL,
+      original_content TEXT NOT NULL,
+      translations_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+  `);
+  legacyDb
+    .prepare(
+      `INSERT INTO skills (id, name, name_en, description, description_en, source, source_badge, file_name, enabled, original_language, original_content, translations_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      'builtin-ieee-academic-writing',
+      'Old IEEE Skill',
+      null,
+      'Old desc',
+      null,
+      'builtin',
+      '内置自编示例',
+      'old.md',
+      0, // User had explicitly disabled it!
+      'zh',
+      '# old',
+      '{}',
+      '2026-01-01T00:00:00.000Z',
+      '2026-01-02T00:00:00.000Z',
+    );
+  legacyDb
+    .prepare(
+      `INSERT INTO skills (id, name, name_en, description, description_en, source, source_badge, file_name, enabled, original_language, original_content, translations_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      'skill-user-keep-1',
+      '我的课题组专属规范',
+      null,
+      '不可丢失的用户技能',
+      null,
+      'user',
+      '用户导入',
+      'lab.md',
+      1,
+      'zh',
+      '# 我的课题组专属规范\n保留原文。',
+      '{}',
+      '2026-01-03T00:00:00.000Z',
+      '2026-01-03T00:00:00.000Z',
+    );
+  legacyDb.close();
+
+  const store = new SkillStore(tmp.dir);
+  try {
+    const all = store.list();
+    // 5 upgraded built-ins + 1 preserved user skill = 6 total!
+    assert.equal(all.length, 6);
+    const ieee = store.get('builtin-ieee-academic-writing');
+    assert.equal(ieee.enabled, false, 'Must preserve user disabled preference on existing builtin');
+    const keptUser = store.get('skill-user-keep-1');
+    assert.equal(keptUser.name, '我的课题组专属规范');
+    assert.equal(keptUser.originalContent, '# 我的课题组专属规范\n保留原文。');
+    assert.equal(keptUser.enabled, true);
+  } finally {
+    store.close();
     tmp.cleanup();
   }
 });

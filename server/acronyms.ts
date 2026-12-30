@@ -74,6 +74,24 @@ export type AcronymScanReport = {
   scannedAt: string;
 };
 
+export type AcronymFixPreviewItem = {
+  index: number;
+  issueId: string;
+  file: string;
+  line: number;
+  col: number;
+  domain?: AcronymDomain;
+  kind?: AcronymIssueKind;
+  acronym?: string;
+  description: string;
+  originalText: string;
+  replacementText: string;
+  contextBefore: string;
+  contextAfter: string;
+  startOffset: number;
+  endOffset: number;
+};
+
 export type AcronymFileDiffPreview = {
   file: string;
   beforeVersion: string;
@@ -88,6 +106,7 @@ export type AcronymFileDiffPreview = {
 export type AcronymFixPreview = {
   proposalId: string;
   projectId: string;
+  items: AcronymFixPreviewItem[];
   files: AcronymFileDiffPreview[];
   appliedIssueIds: string[];
   skippedIssueIds: string[];
@@ -103,6 +122,11 @@ type StoredFixProposal = {
     beforeVersion: string;
     before: string;
     after: string;
+  }>;
+  items: Array<{
+    issueId: string;
+    file: string;
+    fix: AcronymFix;
   }>;
 };
 
@@ -1592,6 +1616,55 @@ export function scanAcronymsInFiles(
   };
 }
 
+function extractLocalContext(
+  raw: string,
+  startOffset: number,
+  endOffset: number,
+  maxSide = 82,
+): {contextBefore: string; contextAfter: string} {
+  // Look backward within the same paragraph (stop at blank line \n\n)
+  const rawBeforeStart = Math.max(0, startOffset - maxSide - 24);
+  let beforeSlice = raw.slice(rawBeforeStart, startOffset);
+  const lastBlank = beforeSlice.lastIndexOf('\n\n');
+  let truncatedBefore = rawBeforeStart > 0;
+  if (lastBlank >= 0) {
+    beforeSlice = beforeSlice.slice(lastBlank + 2);
+    truncatedBefore = false;
+  }
+  beforeSlice = beforeSlice.replace(/\r?\n/g, ' ').replace(/\s{2,}/g, ' ');
+  if (beforeSlice.length > maxSide) {
+    beforeSlice = beforeSlice.slice(beforeSlice.length - maxSide);
+    truncatedBefore = true;
+    const firstSpace = beforeSlice.indexOf(' ');
+    if (firstSpace > 0 && firstSpace < 18) {
+      beforeSlice = beforeSlice.slice(firstSpace + 1);
+    }
+  }
+  // Prefer starting at sentence boundary if one exists early in the window
+  const contextBefore = (truncatedBefore ? '…' : '') + beforeSlice.replace(/^\s+/, '');
+
+  // Look forward within the same paragraph
+  const rawAfterEnd = Math.min(raw.length, endOffset + maxSide + 24);
+  let afterSlice = raw.slice(endOffset, rawAfterEnd);
+  const nextBlank = afterSlice.indexOf('\n\n');
+  let truncatedAfter = rawAfterEnd < raw.length;
+  if (nextBlank >= 0) {
+    afterSlice = afterSlice.slice(0, nextBlank);
+    truncatedAfter = false;
+  }
+  afterSlice = afterSlice.replace(/\r?\n/g, ' ').replace(/\s{2,}/g, ' ');
+  if (afterSlice.length > maxSide) {
+    afterSlice = afterSlice.slice(0, maxSide);
+    truncatedAfter = true;
+    const lastSpace = afterSlice.lastIndexOf(' ');
+    if (lastSpace > maxSide - 20 && lastSpace > 10) {
+      afterSlice = afterSlice.slice(0, lastSpace);
+    }
+  }
+  const contextAfter = afterSlice.replace(/\s+$/, '') + (truncatedAfter ? '…' : '');
+  return {contextBefore, contextAfter};
+}
+
 export class AcronymService {
   private proposals = new Map<string, StoredFixProposal>();
 
@@ -1607,7 +1680,13 @@ export class AcronymService {
   previewFix(params: {
     projectId: string;
     fileVersions: Record<string, string>;
-    fixes: Array<{issueId: string; fix: AcronymFix}>;
+    fixes: Array<{
+      issueId: string;
+      domain?: AcronymDomain;
+      kind?: AcronymIssueKind;
+      acronym?: string;
+      fix: AcronymFix;
+    }>;
   }): AcronymFixPreview {
     const {projectId, fileVersions, fixes} = params;
     this.files.project(projectId);
@@ -1616,7 +1695,16 @@ export class AcronymService {
     }
 
     // Group fixes by file
-    const byFile = new Map<string, Array<{issueId: string; fix: AcronymFix}>>();
+    const byFile = new Map<
+      string,
+      Array<{
+        issueId: string;
+        domain?: AcronymDomain;
+        kind?: AcronymIssueKind;
+        acronym?: string;
+        fix: AcronymFix;
+      }>
+    >();
     for (const item of fixes) {
       if (!item?.fix?.file) continue;
       const list = byFile.get(item.fix.file) || [];
@@ -1626,6 +1714,8 @@ export class AcronymService {
 
     const previewFiles: AcronymFileDiffPreview[] = [];
     const proposalFiles: StoredFixProposal['files'] = [];
+    const proposalItems: StoredFixProposal['items'] = [];
+    const previewItemsRaw: Omit<AcronymFixPreviewItem, 'index'>[] = [];
     const appliedIssueIds: string[] = [];
     const skippedIssueIds: string[] = [];
 
@@ -1662,6 +1752,35 @@ export class AcronymService {
           skippedIssueIds.push(item.issueId);
           continue;
         }
+        const {line, col} = lineAndColAt(current.content, startOffset);
+        const {contextBefore, contextAfter} = extractLocalContext(
+          current.content,
+          startOffset,
+          endOffset,
+        );
+        previewItemsRaw.push({
+          issueId: item.issueId,
+          file: relFile,
+          line: item.fix.line || line,
+          col,
+          domain: item.domain,
+          kind: item.kind,
+          acronym: item.acronym,
+          description:
+            item.fix.description || `将「${originalText}」替换为「${replacementText}」`,
+          originalText,
+          replacementText,
+          contextBefore,
+          contextAfter,
+          startOffset,
+          endOffset,
+        });
+        proposalItems.push({
+          issueId: item.issueId,
+          file: relFile,
+          fix: item.fix,
+        });
+
         nextContent =
           nextContent.slice(0, startOffset) + replacementText + nextContent.slice(endOffset);
         lastAppliedStart = startOffset;
@@ -1710,6 +1829,16 @@ export class AcronymService {
       throw Error('所选修复项未产生有效文本差异或位置已失效，请重新扫描。');
     }
 
+    // Sort per-item preview cards in natural reading order (file -> line -> offset)
+    previewItemsRaw.sort(
+      (a, b) =>
+        a.file.localeCompare(b.file) || a.line - b.line || a.startOffset - b.startOffset,
+    );
+    const items: AcronymFixPreviewItem[] = previewItemsRaw.map((item, idx) => ({
+      index: idx + 1,
+      ...item,
+    }));
+
     if (this.proposals.size >= 50) this.proposals.clear();
     const proposalId = randomUUID();
     this.proposals.set(proposalId, {
@@ -1717,13 +1846,15 @@ export class AcronymService {
       projectId,
       created: Date.now(),
       files: proposalFiles,
+      items: proposalItems,
     });
 
     return {
       proposalId,
       projectId,
+      items,
       files: previewFiles,
-      appliedIssueIds,
+      appliedIssueIds: items.map((i) => i.issueId),
       skippedIssueIds,
       createdAt: new Date().toISOString(),
     };
@@ -1733,10 +1864,12 @@ export class AcronymService {
     projectId: string;
     proposalId: string;
     confirm: boolean;
+    selectedIssueIds?: string[];
   }): {
     ok: true;
     snapshotId: string;
     snapshotDir: string;
+    appliedIssueIds: string[];
     updatedFiles: Array<{file: string; version: string}>;
   } {
     if (params.confirm !== true) {
@@ -1753,8 +1886,69 @@ export class AcronymService {
 
     const project = this.files.project(params.projectId);
 
+    // Determine effective files & target content (supporting subset selection in preview UI)
+    let filesToWrite: Array<{
+      file: string;
+      beforeVersion: string;
+      before: string;
+      after: string;
+    }> = proposal.files;
+    let appliedIssueIds = proposal.items.map((i) => i.issueId);
+
+    if (Array.isArray(params.selectedIssueIds)) {
+      const selectedSet = new Set(params.selectedIssueIds.map(String));
+      const chosenItems = proposal.items.filter((i) => selectedSet.has(i.issueId));
+      if (chosenItems.length === 0) {
+        throw Error('请至少保留一项勾选的缩写修复。');
+      }
+      const fileLookup = new Map(proposal.files.map((f) => [f.file, f]));
+      const byFile = new Map<string, Array<{issueId: string; fix: AcronymFix}>>();
+      for (const item of chosenItems) {
+        const list = byFile.get(item.file) || [];
+        list.push({issueId: item.issueId, fix: item.fix});
+        byFile.set(item.file, list);
+      }
+
+      filesToWrite = [];
+      appliedIssueIds = [];
+      for (const [relFile, list] of byFile.entries()) {
+        const base = fileLookup.get(relFile);
+        if (!base) continue;
+        const sorted = [...list].sort((a, b) => b.fix.startOffset - a.fix.startOffset);
+        let nextContent = base.before;
+        let lastStart = Number.POSITIVE_INFINITY;
+        for (const entry of sorted) {
+          const {startOffset, endOffset, originalText, replacementText} = entry.fix;
+          if (
+            startOffset < 0 ||
+            endOffset > nextContent.length ||
+            startOffset >= endOffset ||
+            endOffset > lastStart
+          ) {
+            continue;
+          }
+          if (nextContent.slice(startOffset, endOffset) !== originalText) continue;
+          nextContent =
+            nextContent.slice(0, startOffset) + replacementText + nextContent.slice(endOffset);
+          lastStart = startOffset;
+          appliedIssueIds.push(entry.issueId);
+        }
+        if (nextContent !== base.before) {
+          filesToWrite.push({
+            file: relFile,
+            beforeVersion: base.beforeVersion,
+            before: base.before,
+            after: nextContent,
+          });
+        }
+      }
+      if (filesToWrite.length === 0) {
+        throw Error('所选修复项未产生有效修改，请重新生成差异预览。');
+      }
+    }
+
     // Phase 1: Verify ALL files' disk versions match before writing ANY file!
-    for (const f of proposal.files) {
+    for (const f of filesToWrite) {
       const current = this.files.read(params.projectId, f.file);
       if (current.version !== f.beforeVersion) {
         const err: any = Error(
@@ -1771,8 +1965,8 @@ export class AcronymService {
     mkdirSync(snapshotDir, {recursive: true});
     const metadata: Array<{file: string; beforeVersion: string; afterVersion?: string; snapshotFile: string}> = [];
 
-    for (let idx = 0; idx < proposal.files.length; idx++) {
-      const f = proposal.files[idx];
+    for (let idx = 0; idx < filesToWrite.length; idx++) {
+      const f = filesToWrite[idx];
       const snapName = `${idx}-${f.file.replace(/[\\/]/g, '__')}.before.txt`;
       writeFileSync(join(snapshotDir, snapName), f.before, 'utf8');
       metadata.push({file: f.file, beforeVersion: f.beforeVersion, snapshotFile: snapName});
@@ -1780,8 +1974,8 @@ export class AcronymService {
 
     // Phase 3: Atomic write each file
     const updatedFiles: Array<{file: string; version: string}> = [];
-    for (let idx = 0; idx < proposal.files.length; idx++) {
-      const f = proposal.files[idx];
+    for (let idx = 0; idx < filesToWrite.length; idx++) {
+      const f = filesToWrite[idx];
       const absTarget = safePath(project.root, f.file);
       const tempPath = join(dirname(absTarget), `.acronym-save-${randomUUID()}`);
       writeFileSync(tempPath, f.after, 'utf8');
@@ -1800,6 +1994,7 @@ export class AcronymService {
           proposalId: proposal.id,
           projectId: params.projectId,
           project: project.root,
+          appliedIssueIds,
           at: new Date().toISOString(),
           files: metadata,
         },
@@ -1814,6 +2009,7 @@ export class AcronymService {
       ok: true,
       snapshotId,
       snapshotDir,
+      appliedIssueIds,
       updatedFiles,
     };
   }

@@ -973,9 +973,11 @@ export default function Ide() {
     }
   }
 
+  const sidebarReserved = sidebarOpen ? 248 : 0;
+  const maxAvailableDrawer = Math.max(460, window.innerWidth - sidebarReserved - 380);
   const effectiveDrawerWidth = drawerExpanded
-    ? Math.max(580, Math.min(980, window.innerWidth - 420))
-    : drawerWidth;
+    ? Math.min(820, maxAvailableDrawer)
+    : Math.min(drawerWidth, maxAvailableDrawer);
 
   const resize = (axis: 'vertical' | 'horizontal', event: React.PointerEvent) => {
     event.preventDefault();
@@ -987,7 +989,8 @@ export default function Ide() {
         setBottomHeight(Math.max(140, Math.min(window.innerHeight - 240, original + delta)));
       } else {
         setDrawerExpanded(false);
-        setDrawerWidth(Math.max(340, Math.min(window.innerWidth - 360, original + delta)));
+        const maxW = Math.max(360, window.innerWidth - (sidebarOpen ? 248 : 0) - 340);
+        setDrawerWidth(Math.max(340, Math.min(maxW, original + delta)));
       }
     };
     const stop = () => {

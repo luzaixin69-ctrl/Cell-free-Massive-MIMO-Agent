@@ -149,10 +149,43 @@ export class LocalResearchDb {
         original_language TEXT NOT NULL,
         original_content TEXT NOT NULL,
         translations_json TEXT NOT NULL,
+        tags_json TEXT,
+        category TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS knowledge_syntheses (
+        id TEXT PRIMARY KEY,
+        topic_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        source_doc_ids_json TEXT NOT NULL,
+        source_doc_titles_json TEXT NOT NULL,
+        cards_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        model TEXT NOT NULL,
+        total_input_chars INTEGER NOT NULL,
+        estimated_tokens INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_knowledge_syntheses_topic
+        ON knowledge_syntheses(topic_id);
     `);
+
+    // Smooth idempotent column upgrades for existing SQLite databases (never drops user data)
+    try {
+      const skillCols = db.prepare('PRAGMA table_info(skills)').all();
+      const colNames = new Set(skillCols.map((c: any) => String(c.name)));
+      if (!colNames.has('tags_json')) {
+        db.exec('ALTER TABLE skills ADD COLUMN tags_json TEXT');
+      }
+      if (!colNames.has('category')) {
+        db.exec('ALTER TABLE skills ADD COLUMN category TEXT');
+      }
+    } catch {
+      // ignore if already migrated
+    }
 
     try {
       db.exec(`

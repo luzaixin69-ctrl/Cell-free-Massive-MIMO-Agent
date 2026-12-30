@@ -328,3 +328,228 @@ test('AI compilation enforces token estimate & confirmation, reports unconfigure
     tmp.cleanup();
   }
 });
+
+test('enriched subtopic cards & classic recommended papers (zero fake DOIs) and idempotent SQLite upgrade preserving monograph + user docs', async () => {
+  const sharedBuiltinDir = resolve(import.meta.dirname, '../data/knowledge/builtin');
+  const tmp = tempDir('kb-catalog-');
+  const store = new KnowledgeStore(tmp.dir, undefined, sharedBuiltinDir);
+  try {
+    const ov = store.getOverview();
+    const subtopicIds = ['isac', 'swipt', 'ris-starris', 'ma', 'fa'];
+    for (const tid of subtopicIds) {
+      const cards = ov.builtinCards.filter((c) => c.topicId === tid);
+      assert.ok(cards.length >= 4, `Topic ${tid} should have >=4 domain guide cards, got ${cards.length}`);
+      const topic = ov.topics.find((t) => t.id === tid)!;
+      assert.ok(
+        topic.recommendedSources.length >= 5,
+        `Topic ${tid} should have >=5 classic recommended papers, got ${topic.recommendedSources.length}`,
+      );
+      assert.ok(topic.recommendedSources.every((r) => r.status === 'not-imported'));
+      assert.ok(topic.recommendedSources.every((r) => !/\b10\.\d{4,}\//.test(r.note)));
+    }
+    const cfTopic = ov.topics.find((t) => t.id === 'cell-free-book')!;
+    assert.ok(cfTopic.builtinCardCount >= 4);
+    assert.ok(cfTopic.recommendedSources.length >= 5);
+
+    // Build monograph index + import user doc, then reopen store to verify idempotent sync preserves all data
+    const idx = await store.bootstrapBuiltinBook();
+    const userDoc = await store.importDocument({
+      fileName: 'user-keep.md',
+      buffer: Buffer.from('# Keep Me\nUniqueUserMarker4242 preserved across upgrades.\n', 'utf8'),
+      topicId: 'swipt',
+    });
+    store.close();
+
+    const reopened = new KnowledgeStore(tmp.dir, undefined, sharedBuiltinDir);
+    try {
+      const ov2 = reopened.getOverview();
+      assert.equal(ov2.builtinBook.indexed, true);
+      assert.equal(ov2.builtinBook.pageCount, idx.pageCount);
+      assert.ok(ov2.documents.some((d) => d.id === userDoc.id));
+      reopened.setMountedTopics(['swipt', 'cell-free-book']);
+      const userHit = reopened.search({query: 'UniqueUserMarker4242'});
+      assert.equal(userHit.hits.length, 1);
+      const bookHit = reopened.search({query: 'pilot contamination'});
+      assert.ok(bookHit.hits.some((h) => h.layer === 'builtin-book'));
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    store.close();
+    tmp.cleanup();
+  }
+});
+
+test('multi-document batch synthesis compilation: token estimate, new topic creation, source attribution, FTS5 search, persistence & cancellation', async () => {
+  const tmp = tempDir('kb-batch-');
+  const settings = new ModelSettingsStore(tmp.dir, () => undefined);
+  const runner = createKnowledgeModelRunner(settings);
+  const store = new KnowledgeStore(tmp.dir, runner);
+
+  let mockDelayMs = 0;
+  const mockServer = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      const finish = () => {
+        if (res.writableEnded || req.destroyed) return;
+        const synthCards = [
+          {
+            category: '系统模型对比',
+            title: 'STAR-RIS 与 MA 在 Cell-Free SWIPT 中的架构对比',
+            content:
+              '文献 A 采用双侧透反射 STAR-RIS 解决 360° 覆盖（p. 1），文献 B 利用可移动天线场响应信道重构多径相位（L1-24）。',
+            sourceRefs: 'Paper A STAR-RIS (p. 1); Paper B MA-SWIPT (L1-24)',
+          },
+          {
+            category: '优化方法与算法对比',
+            title: 'PDD 耦合相移优化 vs. MM/SCA 连续位置优化',
+            content:
+              '文献 A 采用惩罚对偶分解（PDD）处理耦合相移约束，文献 B 通过 Majorization-Minimization (MM) 满足最小阵元间距约束，synthmarker9981。',
+            sourceRefs: 'Paper A STAR-RIS (p. 1); Paper B MA-SWIPT (L1-24)',
+          },
+        ];
+        res.writeHead(200, {'Content-Type': 'application/json'});
+        res.end(
+          JSON.stringify({
+            id: 'mock-batch-1',
+            model: 'mock-synth-model',
+            choices: [
+              {
+                index: 0,
+                message: {role: 'assistant', content: JSON.stringify(synthCards)},
+                finish_reason: 'stop',
+              },
+            ],
+          }),
+        );
+      };
+      if (mockDelayMs > 0) {
+        const t = setTimeout(finish, mockDelayMs);
+        req.on('close', () => clearTimeout(t));
+      } else {
+        finish();
+      }
+    });
+  });
+
+  await new Promise<void>((res) => mockServer.listen(0, '127.0.0.1', () => res()));
+  const mockPort = (mockServer.address() as AddressInfo).port;
+
+  try {
+    const docA = await store.importDocument({
+      fileName: 'paper-a.pdf',
+      buffer: buildTinyPdfBuffer('Paper A STAR-RIS coupled phase shift PDD optimization in Cell-Free SWIPT'),
+      topicId: 'ris-starris',
+      title: 'Paper A STAR-RIS',
+    });
+    const docB = await store.importDocument({
+      fileName: 'paper-b.md',
+      buffer: Buffer.from(
+        '# Paper B MA-SWIPT\nMovable antenna field-response channel with MM and SCA minimum spacing constraint.\n',
+        'utf8',
+      ),
+      topicId: 'ma',
+      title: 'Paper B MA-SWIPT',
+    });
+
+    // 1. Token estimate lists both docs and detects unconfigured model
+    const estBefore = await store.estimateBatchCompilation({docIds: [docA.id, docB.id]});
+    assert.equal(estBefore.docs.length, 2);
+    assert.ok(estBefore.estimatedInputTokens > 0);
+    assert.ok(estBefore.estimatedOutputTokens > 0);
+    assert.equal(
+      estBefore.estimatedTotalTokens,
+      estBefore.estimatedInputTokens + estBefore.estimatedOutputTokens,
+    );
+    assert.equal(estBefore.modelReady, false);
+
+    // 2. Enforces explicit confirmation and configured model
+    await assert.rejects(
+      () => store.startBatchCompilation({docIds: [docA.id, docB.id], confirm: false}),
+      /确认/,
+    );
+    await assert.rejects(
+      () => store.startBatchCompilation({docIds: [docA.id, docB.id], confirm: true}),
+      (err: any) => err?.code === 'MODEL_NOT_CONFIGURED',
+    );
+
+    // 3. Configure local mock HTTP model and compile into a brand-new topic
+    settings.update({
+      mode: 'openai-compatible',
+      presetId: 'custom',
+      baseUrl: `http://127.0.0.1:${mockPort}/v1`,
+      model: 'mock-synth-model',
+      apiKey: 'sk-local-mock-test-only',
+    });
+
+    const job = await store.startBatchCompilation({
+      docIds: [docA.id, docB.id],
+      newTopicName: 'MA-STAR-RIS 联合汇总专题',
+      sampleTitle: 'STAR-RIS 与 MA 联合对比样本',
+      mode: 'comparative-synthesis',
+      confirm: true,
+    });
+    assert.equal(job.kind, 'batch');
+    assert.equal(job.docIds?.length, 2);
+
+    let latest = job;
+    for (let i = 0; i < 40 && latest.status === 'running'; i++) {
+      await new Promise((r) => setTimeout(r, 40));
+      latest = store.getCompileJob(job.id);
+    }
+    assert.equal(latest.status, 'completed', JSON.stringify(latest));
+    assert.equal(latest.cardsCreated, 2);
+    assert.ok(latest.synthesisId);
+    assert.ok(latest.targetTopicId);
+
+    // 4. Verify synthesis sample is indexed in FTS5, searchable, viewable, and mounted for Agent chat
+    const ov = store.getOverview();
+    assert.equal(ov.syntheses.length, 1);
+    assert.deepEqual(ov.syntheses[0].sourceDocIds, [docA.id, docB.id]);
+    assert.ok(ov.mountedTopicIds.includes(latest.targetTopicId!));
+
+    const searchRes = store.search({query: 'synthmarker9981', topicIds: [latest.targetTopicId!]});
+    assert.equal(searchRes.hits.length, 1);
+    assert.equal(searchRes.hits[0].layer, 'compiled-synthesis');
+    assert.ok(searchRes.hits[0].citationLabel.includes('多文献汇总样本'));
+
+    const ctx = store.getContext({
+      sourceId: searchRes.hits[0].sourceId,
+      chunkId: searchRes.hits[0].chunkId,
+    });
+    assert.equal(ctx.layer, 'compiled-synthesis');
+    assert.ok(ctx.attribution?.includes('Paper A STAR-RIS'));
+    assert.ok(ctx.attribution?.includes('Paper B MA-SWIPT'));
+
+    const agentCtx = store.buildAgentKnowledgeContext('synthmarker9981');
+    assert.ok(agentCtx.promptBlock.includes('多文献汇总样本'));
+
+    // 5. Verify persistence across DB reopen
+    store.close();
+    const reopened = new KnowledgeStore(tmp.dir, runner);
+    try {
+      const ov2 = reopened.getOverview();
+      assert.equal(ov2.syntheses.length, 1);
+      assert.equal(ov2.syntheses[0].title, 'STAR-RIS 与 MA 联合对比样本');
+      const hit2 = reopened.search({query: 'synthmarker9981'});
+      assert.equal(hit2.hits.length, 1);
+
+      // 6. Test cancellation on slow batch synthesis
+      mockDelayMs = 4000;
+      const slowBatch = await reopened.startBatchCompilation({
+        docIds: [docA.id, docB.id],
+        targetTopicId: latest.targetTopicId,
+        confirm: true,
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      const canceled = reopened.cancelCompileJob(slowBatch.id);
+      assert.equal(canceled.status, 'canceled');
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    store.close();
+    await new Promise<void>((res) => mockServer.close(() => res()));
+    tmp.cleanup();
+  }
+});

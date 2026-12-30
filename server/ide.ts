@@ -75,6 +75,10 @@ export function createIde(
     storage: multer.memoryStorage(),
     limits: {fileSize: 25 * 1024 * 1024, files: 1},
   });
+  const uploadBatchDocs = multer({
+    storage: multer.memoryStorage(),
+    limits: {fileSize: 25 * 1024 * 1024, files: 20},
+  });
   const uploadSkill = multer({
     storage: multer.memoryStorage(),
     limits: {fileSize: 2 * 1024 * 1024, files: 1},
@@ -268,6 +272,9 @@ export function createIde(
         projectId,
         proposalId: String(req.body?.proposalId || ''),
         confirm: req.body?.confirm === true,
+        selectedIssueIds: Array.isArray(req.body?.selectedIssueIds)
+          ? req.body.selectedIssueIds.map(String)
+          : undefined,
       });
       for (const f of result.updatedFiles) {
         hub.emit({type: 'file-saved', projectId, path: f.file, source: 'acronyms'});
@@ -415,9 +422,110 @@ export function createIde(
     }
   });
 
+  router.post('/knowledge/documents/import-batch', uploadBatchDocs.array('files', 20), async (req, res) => {
+    try {
+      const filesList = Array.isArray(req.files) ? req.files : [];
+      if (filesList.length === 0) {
+        throw Error('请至少选择 1 个 .pdf / .tex / .md / .txt 文件进行批量导入。');
+      }
+
+      let targetTopicId = req.body?.topicId ? String(req.body.topicId) : undefined;
+      if (req.body?.newTopicName && String(req.body.newTopicName).trim()) {
+        const created = knowledge.createTopic({name: String(req.body.newTopicName).trim()});
+        targetTopicId = created.id;
+      }
+
+      const imported: Array<{
+        id: string;
+        topicId: string;
+        title: string;
+        fileName: string;
+        fileType: string;
+        charCount: number;
+        pageCount?: number;
+        rawChunkCount: number;
+      }> = [];
+      const failed: Array<{fileName: string; error: string}> = [];
+
+      for (const f of filesList) {
+        try {
+          const doc = await knowledge.importDocument({
+            fileName: f.originalname || 'document.txt',
+            buffer: f.buffer,
+            topicId: targetTopicId,
+          });
+          imported.push({
+            id: doc.id,
+            topicId: doc.topicId,
+            title: doc.title,
+            fileName: doc.fileName,
+            fileType: doc.fileType,
+            charCount: doc.charCount,
+            pageCount: doc.pageCount,
+            rawChunkCount: doc.rawChunks.length,
+          });
+        } catch (e) {
+          failed.push({
+            fileName: f.originalname || 'unknown',
+            error: (e as Error).message || '导入失败',
+          });
+        }
+      }
+
+      if (imported.length === 0 && failed.length > 0) {
+        throw Error(`批量导入失败：${failed.map((x) => `${x.fileName} (${x.error})`).join('；')}`);
+      }
+
+      res.json({
+        documents: imported,
+        failed,
+        overview: knowledge.getOverview(),
+      });
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
   router.delete('/knowledge/documents/:id', (req, res) => {
     try {
       knowledge.deleteDocument(String(req.params.id || ''));
+      res.json({ok: true, overview: knowledge.getOverview()});
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.post('/knowledge/compile-batch/estimate', async (req, res) => {
+    try {
+      const docIds = Array.isArray(req.body?.docIds) ? req.body.docIds.map(String) : [];
+      const mode = typeof req.body?.mode === 'string' ? (req.body.mode as any) : undefined;
+      const estimate = await knowledge.estimateBatchCompilation({docIds, mode});
+      res.json(estimate);
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.post('/knowledge/compile-batch', async (req, res) => {
+    try {
+      const docIds = Array.isArray(req.body?.docIds) ? req.body.docIds.map(String) : [];
+      const job = await knowledge.startBatchCompilation({
+        docIds,
+        targetTopicId: typeof req.body?.targetTopicId === 'string' ? req.body.targetTopicId : undefined,
+        newTopicName: typeof req.body?.newTopicName === 'string' ? req.body.newTopicName : undefined,
+        sampleTitle: typeof req.body?.sampleTitle === 'string' ? req.body.sampleTitle : undefined,
+        mode: typeof req.body?.mode === 'string' ? (req.body.mode as any) : undefined,
+        confirm: req.body?.confirm === true,
+      });
+      res.json(job);
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.delete('/knowledge/syntheses/:id', (req, res) => {
+    try {
+      knowledge.deleteSynthesis(String(req.params.id || ''));
       res.json({ok: true, overview: knowledge.getOverview()});
     } catch (e) {
       sendError(res, e);
@@ -479,12 +587,40 @@ export function createIde(
       const skill = skills.create({
         name: typeof req.body?.name === 'string' ? req.body.name : undefined,
         description: typeof req.body?.description === 'string' ? req.body.description : undefined,
+        category: typeof req.body?.category === 'string' ? req.body.category : undefined,
+        tags: req.body?.tags,
         content,
         fileName: typeof fileName === 'string' ? fileName : undefined,
         enabled:
           req.body?.enabled !== undefined
             ? req.body.enabled === true || req.body.enabled === 'true'
             : true,
+      });
+      res.json({skill, skills: skills.list()});
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.put('/skills/:id', (req, res) => {
+    try {
+      const skill = skills.update(String(req.params.id || ''), {
+        name: typeof req.body?.name === 'string' ? req.body.name : undefined,
+        description: typeof req.body?.description === 'string' ? req.body.description : undefined,
+        category: typeof req.body?.category === 'string' ? req.body.category : undefined,
+        tags: req.body?.tags,
+        content: typeof req.body?.content === 'string' ? req.body.content : undefined,
+      });
+      res.json({skill, skills: skills.list()});
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.post('/skills/:id/duplicate', (req, res) => {
+    try {
+      const skill = skills.duplicate(String(req.params.id || ''), {
+        name: typeof req.body?.name === 'string' ? req.body.name : undefined,
       });
       res.json({skill, skills: skills.list()});
     } catch (e) {

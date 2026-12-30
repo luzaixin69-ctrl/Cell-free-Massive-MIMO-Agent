@@ -1,4 +1,4 @@
-import {useEffect, useRef, useState} from 'react';
+import {useEffect, useMemo, useRef, useState} from 'react';
 import {
   AlertTriangle,
   BookOpen,
@@ -20,6 +20,30 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+
+export type SynthesisMode = 'comparative-synthesis' | 'method-benchmark' | 'survey-brief';
+
+export type SynthesisCard = {
+  id: string;
+  category: string;
+  title: string;
+  content: string;
+  sourceRefs?: string;
+};
+
+export type SynthesisSample = {
+  id: string;
+  topicId: string;
+  title: string;
+  mode: SynthesisMode;
+  sourceDocIds: string[];
+  sourceDocTitles: string[];
+  cards: SynthesisCard[];
+  createdAt: string;
+  model: string;
+  totalInputChars: number;
+  estimatedTokens: number;
+};
 
 export type KnowledgeOverview = {
   storageEngine: 'sqlite' | 'json-fallback';
@@ -52,14 +76,18 @@ export type KnowledgeOverview = {
     indexedDocumentCount: number;
     indexedChunkCount: number;
     compiledCardCount: number;
+    synthesisCount?: number;
     builtinCardCount: number;
     bookReady?: boolean;
     recommendedSources: Array<{
       id: string;
       title: string;
       authorsOrVenue: string;
+      year?: number;
       note: string;
       searchUrl: string;
+      scholarUrl?: string;
+      arxivUrl?: string;
       status: 'not-imported';
     }>;
   }>;
@@ -94,13 +122,18 @@ export type KnowledgeOverview = {
       sourcePages?: string;
     }>;
   }>;
+  syntheses?: SynthesisSample[];
   activeJobs: CompileJob[];
 };
 
 type CompileJob = {
   id: string;
+  kind?: 'single' | 'batch';
   docId: string;
+  docIds?: string[];
   docTitle: string;
+  targetTopicId?: string;
+  synthesisId?: string;
   status: 'running' | 'completed' | 'failed' | 'canceled';
   progress: number;
   stage: string;
@@ -116,7 +149,7 @@ type SearchHit = {
   sourceTitle: string;
   topicId: string;
   topicName: string;
-  layer: 'builtin-book' | 'builtin-card' | 'raw-text' | 'compiled-card';
+  layer: 'builtin-book' | 'builtin-card' | 'raw-text' | 'compiled-card' | 'compiled-synthesis';
   chapter?: string;
   section?: string;
   pdfPage?: number;
@@ -142,6 +175,27 @@ type CompileEstimate = {
   warningText: string;
 };
 
+type BatchCompileEstimate = {
+  docs: Array<{
+    docId: string;
+    title: string;
+    fileName: string;
+    charCount: number;
+    excerptChars: number;
+    pageCount?: number;
+  }>;
+  mode: SynthesisMode;
+  totalRawChars: number;
+  totalInputChars: number;
+  estimatedInputTokens: number;
+  estimatedOutputTokens: number;
+  estimatedTotalTokens: number;
+  modelReady: boolean;
+  modelLabel: string;
+  modelMessage: string;
+  warningText: string;
+};
+
 async function ideReq<T = any>(path: string, body?: unknown, method?: string): Promise<T> {
   const isForm = body instanceof FormData;
   const r = await fetch('/api/ide' + path, {
@@ -159,12 +213,26 @@ function layerBadge(layer: SearchHit['layer']): {label: string; cls: string} {
     case 'builtin-book':
       return {label: '专著原文', cls: 'layer-book'};
     case 'builtin-card':
-      return {label: '内置导览卡', cls: 'layer-card'};
+      return {label: '内置领域导览卡', cls: 'layer-card'};
+    case 'compiled-synthesis':
+      return {label: '多文献汇总样本', cls: 'layer-synthesis'};
     case 'compiled-card':
       return {label: 'AI 知识卡', cls: 'layer-compiled'};
     case 'raw-text':
     default:
       return {label: '论文原文', cls: 'layer-raw'};
+  }
+}
+
+function synthesisModeLabel(mode: SynthesisMode): string {
+  switch (mode) {
+    case 'method-benchmark':
+      return '优化方法与基线对照';
+    case 'survey-brief':
+      return '领域综述与研究空白';
+    case 'comparative-synthesis':
+    default:
+      return '多文献综合对比样本';
   }
 }
 
@@ -204,20 +272,33 @@ export default function KnowledgePanel({
   const [newTopicName, setNewTopicName] = useState('');
   const [newTopicDesc, setNewTopicDesc] = useState('');
 
-  // Import paper form
+  // Batch / Single Import paper form
   const [importTopicId, setImportTopicId] = useState('swipt');
   const [importNewTopic, setImportNewTopic] = useState('');
   const [importTitle, setImportTitle] = useState('');
-  const [importFile, setImportFile] = useState<File | null>(null);
+  const [importFiles, setImportFiles] = useState<File[]>([]);
   const [importing, setImporting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Compile confirmation modal & active job polling
+  // Multi-document selection for batch synthesis compilation
+  const [selectedDocIds, setSelectedDocIds] = useState<Set<string>>(new Set());
+  const [batchEstimate, setBatchEstimate] = useState<BatchCompileEstimate | null>(null);
+  const [batchTargetMode, setBatchTargetMode] = useState<'new' | 'existing'>('new');
+  const [batchNewTopicName, setBatchNewTopicName] = useState('');
+  const [batchTargetTopicId, setBatchTargetTopicId] = useState('swipt');
+  const [batchSampleTitle, setBatchSampleTitle] = useState('');
+  const [batchSynthesisMode, setBatchSynthesisMode] =
+    useState<SynthesisMode>('comparative-synthesis');
+  const [estimatingBatch, setEstimatingBatch] = useState(false);
+  const [startingBatch, setStartingBatch] = useState(false);
+
+  // Single-doc compile confirmation modal & active job polling
   const [compileEstimate, setCompileEstimate] = useState<CompileEstimate | null>(null);
   const [startingCompile, setStartingCompile] = useState(false);
   const [pollingJobId, setPollingJobId] = useState<string | null>(null);
   const [liveJob, setLiveJob] = useState<CompileJob | null>(null);
   const [expandedDocCards, setExpandedDocCards] = useState<string | null>(null);
+  const [expandedSynthesisId, setExpandedSynthesisId] = useState<string | null>(null);
 
   const refreshOverview = async () => {
     const data = await ideReq<KnowledgeOverview>('/knowledge/overview');
@@ -231,6 +312,21 @@ export default function KnowledgePanel({
     }
   }, []);
 
+  // Keep selectedDocIds clean if documents are deleted
+  useEffect(() => {
+    if (!overview) return;
+    const valid = new Set(overview.documents.map((d) => d.id));
+    setSelectedDocIds((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (valid.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [overview?.documents]);
+
   useEffect(() => {
     if (!pollingJobId) return;
     let disposed = false;
@@ -243,8 +339,17 @@ export default function KnowledgePanel({
           setPollingJobId(null);
           await refreshOverview();
           if (job.status === 'completed') {
-            onNotify(`AI 编译完成：已为「${job.docTitle}」生成 ${job.cardsCreated} 张结构化知识卡。`);
-            setExpandedDocCards(job.docId);
+            if (job.kind === 'batch' && job.synthesisId) {
+              onNotify(
+                `多文献汇总编译完成：已生成新知识库样本「${job.docTitle}」（${job.cardsCreated} 张对比卡片）并写入 FTS5 索引。`,
+              );
+              setExpandedSynthesisId(job.synthesisId);
+            } else {
+              onNotify(
+                `AI 编译完成：已为「${job.docTitle}」生成 ${job.cardsCreated} 张结构化知识卡。`,
+              );
+              setExpandedDocCards(job.docId);
+            }
           } else if (job.status === 'canceled') {
             onNotify(`已取消「${job.docTitle}」的 AI 编译任务。`);
           }
@@ -350,7 +455,7 @@ export default function KnowledgePanel({
   };
 
   const handleDeleteTopic = async (topicId: string, name: string) => {
-    if (!window.confirm(`确认删除自定义专题「${name}」及其导入文献吗？`)) return;
+    if (!window.confirm(`确认删除自定义专题「${name}」及其导入文献和汇总样本吗？`)) return;
     setError('');
     try {
       const res = await ideReq<{overview: KnowledgeOverview}>(
@@ -365,38 +470,129 @@ export default function KnowledgePanel({
     }
   };
 
-  const handleImportDoc = async () => {
-    if (!importFile) {
-      setError('请先选择本地 .pdf / .tex / .md / .txt 文件。');
+  const handleImportDocs = async () => {
+    if (importFiles.length === 0) {
+      setError('请先选择 1 个或多个本地 .pdf / .tex / .md / .txt 文件。');
       return;
     }
     setImporting(true);
     setError('');
     try {
-      const fd = new FormData();
-      fd.append('file', importFile);
-      if (importNewTopic.trim()) {
-        fd.append('newTopicName', importNewTopic.trim());
+      if (importFiles.length === 1) {
+        const fd = new FormData();
+        fd.append('file', importFiles[0]);
+        if (importNewTopic.trim()) {
+          fd.append('newTopicName', importNewTopic.trim());
+        } else {
+          fd.append('topicId', importTopicId);
+        }
+        if (importTitle.trim()) fd.append('title', importTitle.trim());
+        const res = await ideReq<{
+          document: {id: string; title: string; rawChunkCount: number; pageCount?: number};
+          overview: KnowledgeOverview;
+        }>('/knowledge/documents/import', fd);
+        onOverviewChange(res.overview);
+        onNotify(
+          `已导入「${res.document.title}」（免费本地提取 ${res.document.rawChunkCount} 个原文分块，0 Token）。`,
+        );
       } else {
-        fd.append('topicId', importTopicId);
+        const fd = new FormData();
+        for (const f of importFiles) {
+          fd.append('files', f);
+        }
+        if (importNewTopic.trim()) {
+          fd.append('newTopicName', importNewTopic.trim());
+        } else {
+          fd.append('topicId', importTopicId);
+        }
+        const res = await ideReq<{
+          documents: Array<{id: string; title: string; rawChunkCount: number}>;
+          failed: Array<{fileName: string; error: string}>;
+          overview: KnowledgeOverview;
+        }>('/knowledge/documents/import-batch', fd);
+        onOverviewChange(res.overview);
+        // Pre-select newly imported docs for immediate multi-doc synthesis
+        setSelectedDocIds((prev) => {
+          const next = new Set(prev);
+          for (const d of res.documents) next.add(d.id);
+          return next;
+        });
+        const totalChunks = res.documents.reduce((s, d) => s + d.rawChunkCount, 0);
+        const failSuffix =
+          res.failed.length > 0 ? `（另有 ${res.failed.length} 篇导入失败）` : '';
+        onNotify(
+          `批量导入完成：成功入库 ${res.documents.length} 篇文献、${totalChunks} 个原文分块（0 Token）${failSuffix}，已自动勾选便于多文献汇总编译。`,
+        );
       }
-      if (importTitle.trim()) fd.append('title', importTitle.trim());
-      const res = await ideReq<{
-        document: {title: string; rawChunkCount: number; pageCount?: number};
-        overview: KnowledgeOverview;
-      }>('/knowledge/documents/import', fd);
-      onOverviewChange(res.overview);
-      setImportFile(null);
+      setImportFiles([]);
       setImportTitle('');
       setImportNewTopic('');
       if (fileInputRef.current) fileInputRef.current.value = '';
-      onNotify(
-        `已导入「${res.document.title}」（免费本地提取 ${res.document.rawChunkCount} 个原文分块，0 Token）。`,
-      );
     } catch (e) {
       setError((e as Error).message);
     } finally {
       setImporting(false);
+    }
+  };
+
+  const toggleSelectDoc = (docId: string) => {
+    setSelectedDocIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(docId)) next.delete(docId);
+      else next.add(docId);
+      return next;
+    });
+  };
+
+  const openBatchCompileConfirm = async () => {
+    const docIds = [...selectedDocIds];
+    if (docIds.length === 0) {
+      setError('请先勾选至少 1 篇已导入文献（推荐勾选 2 篇及以上进行多文献联合汇总）。');
+      return;
+    }
+    setEstimatingBatch(true);
+    setError('');
+    try {
+      const est = await ideReq<BatchCompileEstimate>('/knowledge/compile-batch/estimate', {
+        docIds,
+        mode: batchSynthesisMode,
+      });
+      setBatchEstimate(est);
+      setBatchSampleTitle(`多文献综合对比知识样本（${est.docs.length} 篇）`);
+      setBatchNewTopicName(`多文献汇总知识库（${est.docs.length} 篇）`);
+      const firstDoc = overview?.documents.find((d) => d.id === docIds[0]);
+      if (firstDoc) setBatchTargetTopicId(firstDoc.topicId);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setEstimatingBatch(false);
+    }
+  };
+
+  const confirmStartBatchCompile = async () => {
+    if (!batchEstimate) return;
+    if (batchTargetMode === 'new' && !batchNewTopicName.trim()) {
+      setError('请填写新建目标知识库/专题名称，或切换为写入已有专题。');
+      return;
+    }
+    setStartingBatch(true);
+    setError('');
+    try {
+      const job = await ideReq<CompileJob>('/knowledge/compile-batch', {
+        docIds: batchEstimate.docs.map((d) => d.docId),
+        targetTopicId: batchTargetMode === 'existing' ? batchTargetTopicId : undefined,
+        newTopicName: batchTargetMode === 'new' ? batchNewTopicName.trim() : undefined,
+        sampleTitle: batchSampleTitle.trim() || undefined,
+        mode: batchSynthesisMode,
+        confirm: true,
+      });
+      setBatchEstimate(null);
+      setLiveJob(job);
+      setPollingJobId(job.id);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setStartingBatch(false);
     }
   };
 
@@ -445,8 +641,15 @@ export default function KnowledgePanel({
     }
   };
 
-  const mountedTopics = (overview?.topics || []).filter((t) => t.mounted);
-  const mountedTopicIdsSet = new Set(overview?.mountedTopicIds || []);
+  const mountedTopics = useMemo(
+    () => (overview?.topics || []).filter((t) => t.mounted),
+    [overview],
+  );
+  const mountedTopicIdsSet = useMemo(
+    () => new Set(overview?.mountedTopicIds || []),
+    [overview],
+  );
+  const syntheses = overview?.syntheses || [];
 
   return (
     <div className="research-panel-wrap">
@@ -467,7 +670,7 @@ export default function KnowledgePanel({
             )}
           </div>
           <p className="rp-subtitle">
-            对话召回严格限定于已勾选专题；本地全文检索免费（0 Token），AI 编译知识卡须经你确认 Token 预估后触发。
+            对话召回严格限定于已勾选专题；支持批量导入文献与多文献联合汇总编译，本地检索 0 Token，AI 编译须经你确认 Token 预估。
           </p>
         </div>
         <div className="rp-subtabs">
@@ -483,9 +686,9 @@ export default function KnowledgePanel({
             className={subtab === 'library' ? 'active' : ''}
             onClick={() => setSubtab('library')}
           >
-            导入与 AI 编译
-            {overview && overview.documents.length > 0 && (
-              <em className="tab-count">{overview.documents.length}</em>
+            导入与多文献编译
+            {overview && overview.documents.length + syntheses.length > 0 && (
+              <em className="tab-count">{overview.documents.length + syntheses.length}</em>
             )}
           </button>
         </div>
@@ -635,7 +838,7 @@ export default function KnowledgePanel({
             <input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="免费本地检索（支持英文术语如 pilot contamination、MMSE combining 或中文如 导频污染）…"
+              placeholder="免费本地检索（如 pilot contamination、MMSE combining、导频污染、PDD、CRB）…"
               aria-label="检索知识库"
             />
             <button type="submit" className="primary" disabled={searching || !query.trim()}>
@@ -645,18 +848,23 @@ export default function KnowledgePanel({
 
           <div className="rp-quick-queries">
             <span>快捷检索：</span>
-            {['pilot contamination', 'MMSE combining', '导频污染', 'dynamic cooperation clustering', 'STAR-RIS'].map(
-              (term) => (
-                <button
-                  type="button"
-                  key={term}
-                  className="rp-query-chip"
-                  onClick={() => void runSearch(term)}
-                >
-                  {term}
-                </button>
-              ),
-            )}
+            {[
+              'pilot contamination',
+              'MMSE combining',
+              '导频污染',
+              '耦合相移',
+              '场响应',
+              'CRB',
+            ].map((term) => (
+              <button
+                type="button"
+                key={term}
+                className="rp-query-chip"
+                onClick={() => void runSearch(term)}
+              >
+                {term}
+              </button>
+            ))}
           </div>
 
           {hasSearched && (
@@ -672,7 +880,7 @@ export default function KnowledgePanel({
               ) : (
                 <>
                   <div className="rp-results-meta">
-                    命中 {hits.length} 条真实原文 / 知识卡（范围：
+                    命中 {hits.length} 条真实原文 / 知识卡 / 汇总样本（范围：
                     {mountedTopics.map((t) => t.shortName).join('、') || '无'}）
                   </div>
                   {hits.map((hit) => {
@@ -708,73 +916,176 @@ export default function KnowledgePanel({
             </div>
           )}
 
-          {/* Selected subtopics primer cards & recommended public papers */}
-          {overview && (
+          {/* Mounted Synthesis Samples Preview */}
+          {overview && syntheses.some((s) => mountedTopicIdsSet.has(s.topicId)) && (
             <div className="rp-subtopic-guide">
               <div className="rp-section-head">
-                <h4>已勾选细分专题导览与推荐公开文献（待导入）</h4>
-                <small>明确区分“内置导览卡”与“未入库推荐文献”，绝不把未读论文冒充已建库。</small>
+                <h4>已挂载的多文献汇总知识样本</h4>
+                <small>可直接检索并在 Agent 对话中作为溯源知识引用。</small>
               </div>
-              {overview.builtinCards
-                .filter((c) => mountedTopicIdsSet.has(c.topicId))
-                .map((c) => (
-                  <details className="rp-guide-card" key={c.id}>
-                    <summary>
-                      <span className="rp-layer-pill layer-card">内置导览卡</span>
-                      <b>{c.title}</b>
-                      <small>{c.category}</small>
-                    </summary>
-                    <p>{c.content}</p>
-                    <small className="rp-source-note">来源标注：{c.sourceLabel}</small>
-                  </details>
-                ))}
-
-              {overview.topics
-                .filter((t) => t.mounted && t.recommendedSources.length > 0)
-                .map((t) => (
-                  <div className="rp-rec-group" key={t.id}>
-                    <div className="rp-rec-head">
-                      <strong>{t.name} · 推荐公开论文待导入</strong>
-                      <span className="rp-unimported-tag">未入库</span>
-                    </div>
-                    {t.recommendedSources.map((r) => (
-                      <div className="rp-rec-row" key={r.id}>
-                        <div>
-                          <b>{r.title}</b>
-                          <small>
-                            {r.authorsOrVenue} · {r.note}
-                          </small>
-                        </div>
-                        <a href={r.searchUrl} target="_blank" rel="noreferrer" className="rp-mini-link">
-                          检索入口 <ExternalLink size={11} />
-                        </a>
+              {syntheses
+                .filter((s) => mountedTopicIdsSet.has(s.topicId))
+                .map((s) => {
+                  const topicName =
+                    overview.topics.find((t) => t.id === s.topicId)?.shortName || s.topicId;
+                  return (
+                    <details className="rp-guide-card is-synthesis" key={s.id}>
+                      <summary>
+                        <span className="rp-layer-pill layer-synthesis">多文献汇总样本</span>
+                        <b>{s.title}</b>
+                        <span className="rp-hit-topic">{topicName}</span>
+                        <small>{s.cards.length} 张对比卡</small>
+                      </summary>
+                      <div className="rp-synth-sources">
+                        综合来源（{s.sourceDocTitles.length} 篇）：{s.sourceDocTitles.join('、')}
                       </div>
-                    ))}
+                      <div className="rp-compiled-cards">
+                        {s.cards.map((c) => (
+                          <div className="rp-compiled-card" key={c.id}>
+                            <div className="rp-compiled-card-head">
+                              <span className="rp-layer-pill layer-synthesis">{c.category}</span>
+                              <b>{c.title}</b>
+                              {c.sourceRefs && <small>{c.sourceRefs}</small>}
+                            </div>
+                            <p>{c.content}</p>
+                          </div>
+                        ))}
+                      </div>
+                    </details>
+                  );
+                })}
+            </div>
+          )}
+
+          {/* Enriched Topic Cards & Verified Classic Recommended Papers */}
+          {overview && mountedTopics.length > 0 && (
+            <div className="rp-subtopic-guide">
+              <div className="rp-section-head">
+                <div>
+                  <h4>已勾选专题领域知识卡与经典推荐文献</h4>
+                  <small>
+                    清晰区分「内置领域导览卡」与「推荐经典文献 · 待导入 PDF」，绝不编造 DOI 或冒充已入库全文。
+                  </small>
+                </div>
+              </div>
+
+              {mountedTopics.map((topic) => {
+                const cards = overview.builtinCards.filter((c) => c.topicId === topic.id);
+                const recs = topic.recommendedSources || [];
+                if (cards.length === 0 && recs.length === 0) return null;
+                return (
+                  <div className="rp-topic-block" key={topic.id}>
+                    <div className="rp-topic-block-head">
+                      <strong>{topic.name}</strong>
+                      <div className="rp-topic-block-badges">
+                        {cards.length > 0 && (
+                          <span className="rp-layer-pill layer-card">
+                            {cards.length} 张内置领域导览卡
+                          </span>
+                        )}
+                        {recs.length > 0 && (
+                          <span className="rp-unimported-tag">
+                            {recs.length} 篇经典推荐文献（待导入）
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {cards.length > 0 && (
+                      <div className="rp-guide-stack">
+                        {cards.map((c) => (
+                          <details className="rp-guide-card" key={c.id}>
+                            <summary>
+                              <span className="rp-layer-pill layer-card">内置领域导览卡</span>
+                              <span className="rp-cat-badge">{c.category}</span>
+                              <b>{c.title}</b>
+                            </summary>
+                            <p>{c.content}</p>
+                            <small className="rp-source-note">来源标注：{c.sourceLabel}</small>
+                          </details>
+                        ))}
+                      </div>
+                    )}
+
+                    {recs.length > 0 && (
+                      <div className="rp-rec-group">
+                        <div className="rp-rec-head">
+                          <strong>{topic.shortName} · 经典公开推荐文献清单</strong>
+                          <span className="rp-unimported-tag">推荐经典文献 · 待导入 PDF</span>
+                        </div>
+                        {recs.map((r) => (
+                          <div className="rp-rec-row" key={r.id}>
+                            <div className="rp-rec-main">
+                              <b>{r.title}</b>
+                              <div className="rp-rec-venue">{r.authorsOrVenue}</div>
+                              <small>{r.note}</small>
+                            </div>
+                            <div className="rp-rec-links">
+                              <a
+                                href={r.searchUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="rp-mini-link"
+                                title="在 IEEE Xplore 检索此文献"
+                              >
+                                IEEE <ExternalLink size={11} />
+                              </a>
+                              {r.scholarUrl && (
+                                <a
+                                  href={r.scholarUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="rp-mini-link"
+                                  title="在 Google Scholar 检索此文献"
+                                >
+                                  Scholar <ExternalLink size={11} />
+                                </a>
+                              )}
+                              {r.arxivUrl && (
+                                <a
+                                  href={r.arxivUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="rp-mini-link"
+                                  title="在 arXiv 检索开放预印本"
+                                >
+                                  arXiv <ExternalLink size={11} />
+                                </a>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
-                ))}
+                );
+              })}
             </div>
           )}
         </>
       ) : (
         <>
-          {/* Import Local Paper Form */}
+          {/* Batch / Single Import Local Papers Form */}
           <div className="rp-section-card">
             <div className="rp-section-head">
               <div>
-                <h4>导入本地论文 / 笔记（免费 0 Token）</h4>
-                <small>支持 .pdf、.tex、.md、.txt；导入后立即按页/行建立本地原文全文索引。</small>
+                <h4>批量导入本地论文 / 笔记（免费 0 Token）</h4>
+                <small>
+                  支持一次多选导入多篇 .pdf、.tex、.md、.txt；本地解析保留原文层，立即可检索或勾选多篇联合汇总编译。
+                </small>
               </div>
               <span className="rp-free-tag">0 Token 免费建索引</span>
             </div>
 
             <div className="rp-import-grid">
               <label>
-                <span>选择文件（.pdf / .tex / .md / .txt）</span>
+                <span>选择文件（支持多选 .pdf / .tex / .md / .txt）</span>
                 <input
                   ref={fileInputRef}
                   type="file"
+                  multiple
                   accept=".pdf,.tex,.md,.txt"
-                  onChange={(e) => setImportFile(e.target.files?.[0] || null)}
+                  onChange={(e) => setImportFiles(Array.from(e.target.files || []))}
                 />
               </label>
 
@@ -803,29 +1114,47 @@ export default function KnowledgePanel({
               </label>
 
               <label>
-                <span>自定义文献标题（可选）</span>
+                <span>自定义文献标题（单文件时可选）</span>
                 <input
                   value={importTitle}
+                  disabled={importFiles.length > 1}
                   onChange={(e) => setImportTitle(e.target.value)}
-                  placeholder="默认取文件名"
+                  placeholder={importFiles.length > 1 ? '批量导入自动使用各文件名' : '默认取文件名'}
                 />
               </label>
             </div>
+
+            {importFiles.length > 0 && (
+              <div className="rp-picked-files">
+                <span>已选 {importFiles.length} 个文件：</span>
+                {importFiles.map((f, idx) => (
+                  <span className="rp-picked-chip" key={`${f.name}-${idx}`}>
+                    {f.name}
+                  </span>
+                ))}
+              </div>
+            )}
 
             <div className="rp-import-actions">
               <button
                 type="button"
                 className="primary"
-                disabled={importing || !importFile}
-                onClick={() => void handleImportDoc()}
+                disabled={importing || importFiles.length === 0}
+                onClick={() => void handleImportDocs()}
               >
                 {importing ? <Loader2 size={14} className="spin" /> : <Upload size={14} />}
-                <span>{importing ? '正在本地提取并入库…' : '导入并建立原文索引'}</span>
+                <span>
+                  {importing
+                    ? `正在本地提取 ${importFiles.length} 篇文献…`
+                    : importFiles.length > 1
+                      ? `批量导入 ${importFiles.length} 篇文献并建索引`
+                      : '导入并建立原文索引'}
+                </span>
               </button>
             </div>
           </div>
 
-          {/* Active AI Compile Job Progress */}
+          {/* Active AI Compile / Batch Synthesis Job Progress */}
           {liveJob && (
             <div className={`rp-job-card status-${liveJob.status}`}>
               <div className="rp-job-head">
@@ -837,7 +1166,9 @@ export default function KnowledgePanel({
                   ) : (
                     <AlertTriangle size={14} />
                   )}
-                  <strong>AI 知识卡编译 · {liveJob.docTitle}</strong>
+                  <strong>
+                    {liveJob.kind === 'batch' ? '多文献汇总编译' : 'AI 知识卡编译'} · {liveJob.docTitle}
+                  </strong>
                 </div>
                 {liveJob.status === 'running' ? (
                   <button
@@ -864,19 +1195,145 @@ export default function KnowledgePanel({
             </div>
           )}
 
-          {/* Imported Documents List */}
+          {/* Generated Multi-Doc Synthesis Samples */}
+          {syntheses.length > 0 && (
+            <div className="rp-doc-list">
+              <div className="rp-section-head">
+                <div>
+                  <h4>多文献汇总知识样本（{syntheses.length}）</h4>
+                  <small>
+                    独立标记为多文献汇总样本并已写入 SQLite FTS5 全文索引，勾选所属专题即可在对话中检索引用。
+                  </small>
+                </div>
+              </div>
+
+              {syntheses.map((sample) => {
+                const topicName =
+                  overview?.topics.find((t) => t.id === sample.topicId)?.shortName || sample.topicId;
+                const open = expandedSynthesisId === sample.id;
+                return (
+                  <article className="rp-doc-card is-synthesis-card" key={sample.id}>
+                    <div className="rp-doc-top">
+                      <div className="rp-doc-info">
+                        <div className="rp-doc-title-row">
+                          <span className="rp-layer-pill layer-synthesis">多文献汇总样本</span>
+                          <strong>{sample.title}</strong>
+                          <span className="rp-hit-topic">{topicName}</span>
+                          <span className="rp-cat-badge">{synthesisModeLabel(sample.mode)}</span>
+                        </div>
+                        <small>
+                          综合 {sample.sourceDocTitles.length} 篇文献：{sample.sourceDocTitles.join('、')} ·{' '}
+                          {sample.cards.length} 张对比卡片 · 模型：{sample.model}
+                        </small>
+                      </div>
+                      <div className="rp-doc-actions">
+                        <button
+                          type="button"
+                          className="rp-mini-btn accent"
+                          onClick={() => setExpandedSynthesisId(open ? null : sample.id)}
+                        >
+                          <Layers size={12} />
+                          <span>{open ? '收起汇总卡片' : `查看汇总样本 (${sample.cards.length})`}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="rp-mini-btn danger"
+                          aria-label={`删除汇总样本 ${sample.title}`}
+                          onClick={async () => {
+                            if (!window.confirm(`确认删除多文献汇总样本「${sample.title}」吗？`)) return;
+                            try {
+                              const res = await ideReq<{overview: KnowledgeOverview}>(
+                                `/knowledge/syntheses/${encodeURIComponent(sample.id)}`,
+                                undefined,
+                                'DELETE',
+                              );
+                              onOverviewChange(res.overview);
+                              onNotify(`已删除多文献汇总样本「${sample.title}」。`);
+                            } catch (e) {
+                              setError((e as Error).message);
+                            }
+                          }}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    </div>
+
+                    {open && (
+                      <div className="rp-compiled-cards">
+                        {sample.cards.map((card) => (
+                          <div className="rp-compiled-card" key={card.id}>
+                            <div className="rp-compiled-card-head">
+                              <span className="rp-layer-pill layer-synthesis">{card.category}</span>
+                              <b>{card.title}</b>
+                              {card.sourceRefs && <small>来源：{card.sourceRefs}</small>}
+                            </div>
+                            <p>{card.content}</p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Imported Documents List + Multi-Doc Batch Synthesis Bar */}
           <div className="rp-doc-list">
             <div className="rp-section-head">
-              <h4>已导入文献（{overview?.documents.length || 0}）</h4>
-              <small>原文层与 AI 结构化知识卡层各自独立存储与溯源。</small>
+              <div>
+                <h4>已导入文献（{overview?.documents.length || 0}）</h4>
+                <small>勾选 2 篇及以上文献可一键汇总编译为新的多文献知识库样本；原文层保持独立不被覆盖。</small>
+              </div>
             </div>
+
+            {overview && overview.documents.length > 0 && (
+              <div className="rp-batch-bar">
+                <div className="rp-batch-left">
+                  <button
+                    type="button"
+                    className="rp-mini-btn"
+                    onClick={() => setSelectedDocIds(new Set(overview.documents.map((d) => d.id)))}
+                  >
+                    全选文献 ({overview.documents.length})
+                  </button>
+                  <button
+                    type="button"
+                    className="rp-mini-btn"
+                    onClick={() => setSelectedDocIds(new Set())}
+                  >
+                    清空勾选
+                  </button>
+                  <span className="rp-preview-counter">
+                    已选 <b>{selectedDocIds.size}</b> 篇
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={estimatingBatch || selectedDocIds.size === 0}
+                  onClick={() => void openBatchCompileConfirm()}
+                  title="将已勾选的多篇文献综合对比并编译为一个新的知识库样本（消耗 Token，先弹出确认）"
+                >
+                  {estimatingBatch ? (
+                    <Loader2 size={14} className="spin" />
+                  ) : (
+                    <Sparkles size={14} />
+                  )}
+                  <span>汇总编译为新知识库样本 ({selectedDocIds.size})</span>
+                </button>
+              </div>
+            )}
 
             {!overview || overview.documents.length === 0 ? (
               <div className="rp-empty-card">
                 <FilePlus2 size={18} />
                 <div>
                   <strong>尚未导入个人文献</strong>
-                  <p>在上方上传 PDF / TeX / Markdown 论文后，可立即免费检索原文，也可按需点击“AI 编译成结构化知识库”。</p>
+                  <p>
+                    在上方一次选择 1 篇或多篇 PDF / TeX / Markdown 论文导入后，即可免费检索原文，或勾选多篇文献点击「汇总编译为新知识库样本」。
+                  </p>
                 </div>
               </div>
             ) : (
@@ -884,9 +1341,21 @@ export default function KnowledgePanel({
                 const topicName =
                   overview.topics.find((t) => t.id === doc.topicId)?.shortName || doc.topicId;
                 const cardsOpen = expandedDocCards === doc.id;
+                const isSelected = selectedDocIds.has(doc.id);
                 return (
-                  <article className="rp-doc-card" key={doc.id}>
+                  <article
+                    className={`rp-doc-card ${isSelected ? 'is-selected' : ''}`}
+                    key={doc.id}
+                  >
                     <div className="rp-doc-top">
+                      <label className="rp-doc-check">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => toggleSelectDoc(doc.id)}
+                          aria-label={`勾选文献 ${doc.title} 参与多文献汇总编译`}
+                        />
+                      </label>
                       <div className="rp-doc-info">
                         <div className="rp-doc-title-row">
                           <FileText size={14} />
@@ -897,8 +1366,8 @@ export default function KnowledgePanel({
                           {doc.fileName} · {doc.pageCount ? `${doc.pageCount} 页 · ` : ''}
                           {doc.rawChunkCount} 个原文分块（{doc.charCount.toLocaleString()} 字）
                           {doc.compiledCardCount > 0
-                            ? ` · AI 知识卡 ${doc.compiledCardCount} 张（${doc.compiledModel || '模型'}）`
-                            : ' · 尚未 AI 编译'}
+                            ? ` · 单篇 AI 知识卡 ${doc.compiledCardCount} 张（${doc.compiledModel || '模型'}）`
+                            : ' · 尚未单篇编译'}
                         </small>
                       </div>
                       <div className="rp-doc-actions">
@@ -916,10 +1385,10 @@ export default function KnowledgePanel({
                           type="button"
                           className="rp-mini-btn accent"
                           onClick={() => void openCompileConfirm(doc.id)}
-                          title="将调用当前配置的模型并消耗 Token，点击后先展示 Token 预估确认"
+                          title="仅编译此单篇文献（调用当前配置的模型并消耗 Token，点击后先展示 Token 预估确认）"
                         >
                           <Sparkles size={12} />
-                          <span>AI 编译成结构化知识库</span>
+                          <span>单篇 AI 编译</span>
                         </button>
                         <button
                           type="button"
@@ -966,7 +1435,190 @@ export default function KnowledgePanel({
         </>
       )}
 
-      {/* Token Confirmation Modal for AI Compile */}
+      {/* Multi-Doc Batch Synthesis Token Confirmation Modal */}
+      {batchEstimate && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!startingBatch) setBatchEstimate(null);
+          }}
+        >
+          <section
+            className="ide-modal rp-confirm-modal rp-batch-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="batch-compile-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-title">
+              <h2 id="batch-compile-title">
+                多文献汇总编译为新知识库样本（{batchEstimate.docs.length} 篇）
+              </h2>
+              <button
+                type="button"
+                onClick={() => setBatchEstimate(null)}
+                disabled={startingBatch}
+                aria-label="关闭多文献汇总确认弹窗"
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="rp-token-warning-box">
+              <Cpu size={16} />
+              <div>
+                <strong>确认提示：将调用当前已配置模型并消耗以下预估 Token</strong>
+                <p>{batchEstimate.warningText}</p>
+                <small>
+                  参与文献总字数 {batchEstimate.totalRawChars.toLocaleString()} 字 → 抽取综合输入{' '}
+                  {batchEstimate.totalInputChars.toLocaleString()} 字 · 预估输入约{' '}
+                  <b>{batchEstimate.estimatedInputTokens.toLocaleString()}</b> Tokens + 输出约{' '}
+                  <b>{batchEstimate.estimatedOutputTokens.toLocaleString()}</b> Tokens（合计约{' '}
+                  <b>{batchEstimate.estimatedTotalTokens.toLocaleString()}</b> Tokens）
+                </small>
+              </div>
+            </div>
+
+            <div className="rp-batch-doc-table">
+              <div className="rp-batch-doc-table-head">
+                <span>参与汇总的文献清单（每条结论将强制标注来源文献名与页码）</span>
+                <span>提取字数</span>
+              </div>
+              {batchEstimate.docs.map((d, idx) => (
+                <div className="rp-batch-doc-row" key={d.docId}>
+                  <span>
+                    <b>#{idx + 1}</b> {d.title}{' '}
+                    <small>({d.fileName})</small>
+                  </span>
+                  <small>
+                    {d.excerptChars.toLocaleString()} / {d.charCount.toLocaleString()} 字
+                  </small>
+                </div>
+              ))}
+            </div>
+
+            <div className="rp-import-grid rp-batch-form">
+              <label className="full-span">
+                <span>汇总样本名称</span>
+                <input
+                  value={batchSampleTitle}
+                  onChange={(e) => setBatchSampleTitle(e.target.value)}
+                  placeholder="例如：Cell-Free STAR-RIS SWIPT 多文献对比知识样本"
+                />
+              </label>
+
+              <label className="full-span">
+                <span>汇总编译模式</span>
+                <select
+                  value={batchSynthesisMode}
+                  onChange={(e) => setBatchSynthesisMode(e.target.value as SynthesisMode)}
+                >
+                  <option value="comparative-synthesis">
+                    多文献综合对比知识样本（系统模型 / CSI 假设 / 算法 / 公式符号 / 结论与研究空白）
+                  </option>
+                  <option value="method-benchmark">
+                    优化方法与基线横向对照（WMMSE / FP / SCA / PDD / SDR 复杂度与基线对比）
+                  </option>
+                  <option value="survey-brief">
+                    领域综述与研究空白提炼（研究脉络演进与未解决技术缺口）
+                  </option>
+                </select>
+              </label>
+
+              <div className="full-span rp-target-mode-row">
+                <span>写入目标知识库专题：</span>
+                <div className="rp-seg-group">
+                  <button
+                    type="button"
+                    className={batchTargetMode === 'new' ? 'active' : ''}
+                    onClick={() => setBatchTargetMode('new')}
+                  >
+                    新建专题知识库
+                  </button>
+                  <button
+                    type="button"
+                    className={batchTargetMode === 'existing' ? 'active' : ''}
+                    onClick={() => setBatchTargetMode('existing')}
+                  >
+                    写入已有专题
+                  </button>
+                </div>
+              </div>
+
+              {batchTargetMode === 'new' ? (
+                <label className="full-span">
+                  <span>新专题知识库名称</span>
+                  <input
+                    value={batchNewTopicName}
+                    onChange={(e) => setBatchNewTopicName(e.target.value)}
+                    placeholder="例如：SWIPT-RIS 论文精读汇总"
+                  />
+                </label>
+              ) : (
+                <label className="full-span">
+                  <span>选择已有目标专题</span>
+                  <select
+                    value={batchTargetTopicId}
+                    onChange={(e) => setBatchTargetTopicId(e.target.value)}
+                  >
+                    {(overview?.topics || []).map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+            </div>
+
+            {!batchEstimate.modelReady && (
+              <div className="rp-alert error">
+                <AlertTriangle size={15} />
+                <span>
+                  当前尚未配置或登录模型（{batchEstimate.modelMessage}），请先完成模型配置。
+                </span>
+                <button
+                  type="button"
+                  className="rp-mini-btn"
+                  onClick={() => {
+                    setBatchEstimate(null);
+                    onOpenModelSettings();
+                  }}
+                >
+                  前往设置模型
+                </button>
+              </div>
+            )}
+
+            <div className="modal-actions">
+              <button
+                type="button"
+                onClick={() => setBatchEstimate(null)}
+                disabled={startingBatch}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={
+                  startingBatch ||
+                  !batchEstimate.modelReady ||
+                  (batchTargetMode === 'new' && !batchNewTopicName.trim())
+                }
+                onClick={() => void confirmStartBatchCompile()}
+              >
+                {startingBatch ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />}
+                <span>
+                  确认调用模型（{batchEstimate.modelLabel}）并汇总编译
+                </span>
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* Single-Doc Token Confirmation Modal for AI Compile */}
       {compileEstimate && (
         <div
           className="modal-backdrop"
