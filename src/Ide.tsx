@@ -104,7 +104,65 @@ async function api<T = any>(path: string, body?: unknown, method?: string): Prom
   return data;
 }
 const ide = (p: string, b?: unknown, method?: string) => api('/ide' + p, b, method);
-const perm = (s: string) => (s === 'read-only' || s === 'readOnly' ? '只读' : '允许写入');
+const isActive = (s: Session) => ['running', 'canceling'].includes(s.status);
+
+function DeleteSessionDialog({target, onCancel, onDeleted}: {
+  target: Session;
+  onCancel: () => void;
+  onDeleted: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [error, setError] = useState('');
+  const active = isActive(target);
+  React.useLayoutEffect(() => {
+    const element = dialog.current!;
+    element.showModal();
+    return () => element.close();
+  }, []);
+
+  const confirm = async () => {
+    if (active || deleting) return;
+    setDeleting(true);
+    try {
+      const path = `/sessions/${encodeURIComponent(target.id)}?projectId=${encodeURIComponent(target.projectId)}`;
+      await ide(path, undefined, 'DELETE');
+      onDeleted();
+    } catch (e) {
+      setError('删除失败：' + (e as Error).message);
+      setDeleting(false);
+    }
+  };
+
+  return (
+    <dialog
+      ref={dialog}
+      className="ide-modal delete-session-dialog"
+      aria-labelledby="delete-session-heading"
+      aria-describedby="delete-session-description"
+      onCancel={(e) => {
+        e.preventDefault();
+        if (!deleting) onCancel();
+      }}
+    >
+      <div className="modal-title"><h2 id="delete-session-heading">删除对话？</h2></div>
+      <div id="delete-session-description">
+        <p className="delete-session-title">「{target.title}」</p>
+        仅删除本机工作台中的这条对话及全部消息和草稿。<strong>删除后无法撤销。</strong>
+        <p>项目文件、其他对话、已保存的知识卡和设置都会保留。</p>
+      </div>
+      {(active || error) && <p role="alert" className="text-error">
+        {active ? '请先在该对话中停止任务，等待结束后再删除。' : error}
+      </p>}
+      <div className="modal-actions">
+        <button type="button" disabled={deleting} onClick={onCancel}>取消</button>
+        <button type="button" className="danger-solid" disabled={active || deleting} onClick={confirm}>
+          {deleting ? '正在删除…' : '确认删除'}
+        </button>
+      </div>
+    </dialog>
+  );
+}
 
 export default function Ide() {
   const [prefs, setPrefs] = useState<UiPreferences>(() => loadUiPreferences());
@@ -127,9 +185,18 @@ export default function Ide() {
   const [activePath, setActivePath] = useState('');
   const [revealLine, setRevealLine] = useState<{line: number; seq: number} | undefined>();
   const [sessions, setSessions] = useState<Session[]>([]);
-  const [sessionId, setSessionId] = useState('');
+  const [selectedId, setSessionId] = useState('');
+  const [deleteTargetId, setDeleteTargetId] = useState('');
+  const deleteTarget = sessions.find((s) => s.id === deleteTargetId);
+  const session = sessions.find((s) => s.id === selectedId) ?? sessions[0];
+  const sessionId = session?.id ?? '';
+  const sessionScope = useRef({load: 0, deleted: new Set<string>()});
+  const selectedButton = useRef<HTMLButtonElement>(null);
+  const newButton = useRef<HTMLButtonElement>(null);
   const [permission, setPermission] = useState('workspace-write');
-  const [task, setTask] = useState('');
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const task = drafts[sessionId] ?? '';
+  const setTask = (text: string) => setDrafts((prev) => ({...prev, [sessionId]: text}));
   const [jobs, setJobs] = useState<Job[]>([]);
   const [command, setCommand] = useState('');
   const [terminalTab, setTerminalTab] = useState<'terminal' | 'events'>('terminal');
@@ -162,6 +229,7 @@ export default function Ide() {
 
   // One-click save AI reply as Knowledge Card modal state
   const [saveNoteDraft, setSaveNoteDraft] = useState<{
+    sessionId?: string;
     turnId: string;
     title: string;
     content: string;
@@ -192,9 +260,8 @@ export default function Ide() {
   expandedRef.current = expanded;
 
   const project = projects.find((p) => p.id === projectId);
-  const session = sessions.find((s) => s.id === sessionId);
   const file = tabs.find((t) => t.path === activePath);
-  const running = session && ['running', 'canceling'].includes(session.status);
+  const running = session && isActive(session);
   const activeJob = jobs.find((j) => j.id === terminalId) || jobs.at(-1);
   const effectivePermission: 'read-only' | 'workspace-write' =
     session?.permission === 'read-only'
@@ -292,7 +359,32 @@ export default function Ide() {
       .catch(() => {});
   }, []);
 
+  const forgetSession = useCallback((id: string) => {
+    // DELETE and SSE may arrive in either order, before an older list/create response.
+    const {deleted} = sessionScope.current;
+    if (deleted.has(id)) return;
+    deleted.add(id);
+    setSessions((list) => list.filter((s) => s.id !== id));
+    setSessionId((selected) => selected === id ? '' : selected);
+    setSaveNoteDraft((draft) => draft?.sessionId === id ? null : draft);
+    setDrafts((prev) => {
+      if (!(id in prev)) return prev;
+      const next = {...prev};
+      delete next[id];
+      return next;
+    });
+  }, []);
+
   useEffect(() => {
+    if (deleteTargetId && !deleteTarget) {
+      setDeleteTargetId('');
+      (selectedButton.current ?? newButton.current)?.focus();
+    }
+  }, [deleteTargetId, deleteTarget]);
+
+  useEffect(() => {
+    const scope = {load: 0, deleted: new Set<string>()};
+    sessionScope.current = scope;
     setTabs([]);
     setActivePath('');
     setPreview(undefined);
@@ -303,6 +395,9 @@ export default function Ide() {
     setTrees({});
     setSessions([]);
     setSessionId('');
+    setDeleteTargetId('');
+    setDrafts({});
+    setSaveNoteDraft(null);
     setJobs([]);
     setTerminalId('');
     setAcronymReport(undefined);
@@ -313,15 +408,31 @@ export default function Ide() {
       setDrawerOpen(false);
       return;
     }
+    let disposed = false;
+    const snapshotIds = new Map<string, number>();
+    const loadSessions = async () => {
+      const request = ++scope.load;
+      const list = (await ide('/sessions?projectId=' + projectId)) as Session[];
+      if (disposed || request !== scope.load) return;
+      const visible = list.filter((s) => !scope.deleted.has(s.id));
+      for (const s of visible) snapshotIds.set(s.id, s.events.at(-1)?.id ?? 0);
+      setSessions((current) => {
+        const existing = new Map(current.map((s) => [s.id, s]));
+        return visible.map((s) => {
+          const live = existing.get(s.id);
+          return live && (live.events.at(-1)?.id ?? 0) > (s.events.at(-1)?.id ?? 0) ? live : s;
+        });
+      });
+      setSessionId((id) => visible.some((s) => s.id === id) ? id : visible[0]?.id ?? '');
+    };
     void work(async () => {
-      const [treeData, list, terminal] = await Promise.all([
+      const [treeData, terminal] = await Promise.all([
         ide('/tree?projectId=' + projectId),
-        ide('/sessions?projectId=' + projectId),
         ide('/terminal?projectId=' + projectId),
+        loadSessions(),
       ]);
+      if (disposed) return;
       setTrees({'': treeData});
-      setSessions(list);
-      if (list.length) setSessionId(list[0].id);
       setJobs(terminal);
       setTerminalId(terminal.at(-1)?.id || '');
     }, true);
@@ -333,7 +444,6 @@ export default function Ide() {
       .catch(() => {});
     const source = new EventSource('/api/ide/events?projectId=' + projectId);
     let hadDisconnect = false;
-    let disposed = false;
 
     type BufferedDelta = {
       sessionId: string;
@@ -366,7 +476,8 @@ export default function Ide() {
       setSessions((current) => {
         let changed = false;
         const next = current.map((s) => {
-          const mine = batch.filter((d) => d.sessionId === s.id);
+          const lastId = s.events.at(-1)?.id ?? 0;
+          const mine = batch.filter((d) => d.sessionId === s.id && d.id > lastId);
           if (mine.length === 0) return s;
           changed = true;
           const nextEvents = [...s.events];
@@ -413,10 +524,8 @@ export default function Ide() {
     const resyncSessions = async () => {
       if (disposed) return;
       try {
-        const list = (await ide('/sessions?projectId=' + projectId)) as Session[];
-        if (disposed) return;
         flushPendingDeltas();
-        setSessions(list);
+        await loadSessions();
       } catch {
         // ignore transient reconnect sync failure
       }
@@ -442,6 +551,7 @@ export default function Ide() {
     document.addEventListener('visibilitychange', onVisibilityChange);
 
     source.onmessage = (e) => {
+      if (disposed) return;
       const event = JSON.parse(e.data) as Event;
       if (event.type === 'file-saved') {
         setNotice(
@@ -456,6 +566,17 @@ export default function Ide() {
         void refreshFileTree(projectId);
       }
       if (event.sessionId) {
+        if (event.type === 'session-deleted') {
+          for (const [key, delta] of pendingDeltas) {
+            if (delta.sessionId === event.sessionId) pendingDeltas.delete(key);
+          }
+          snapshotIds.delete(event.sessionId);
+          forgetSession(event.sessionId);
+          return;
+        }
+        // Completed messages replace deltas in storage. Never replay those older
+        // chunks over the snapshot, or an idle session appears to be running again.
+        if (scope.deleted.has(event.sessionId) || event.id <= (snapshotIds.get(event.sessionId) ?? 0)) return;
         if (event.type === 'agent-delta' && typeof event.itemId === 'string' && typeof event.text === 'string') {
           const key = `${event.sessionId}::${event.itemId}`;
           const prev = pendingDeltas.get(key);
@@ -483,13 +604,7 @@ export default function Ide() {
         setSessions((current) =>
           current.map((s) => {
             if (s.id !== event.sessionId) return s;
-            if (
-              s.events.some(
-                (x) => x.id === event.id && x.type === event.type && x.at === event.at,
-              )
-            ) {
-              return s;
-            }
+            if (event.id <= (s.events.at(-1)?.id ?? 0)) return s;
             let status = s.status;
             if (event.type === 'turn-started' || event.type === 'user-message') status = 'running';
             if (event.type === 'turn-completed' || event.type === 'agent-error') status = 'idle';
@@ -562,7 +677,7 @@ export default function Ide() {
       document.removeEventListener('visibilitychange', onVisibilityChange);
       source.close();
     };
-  }, [projectId]);
+  }, [projectId, forgetSession]);
 
   const lastEventSig = session?.events.length
     ? `${session.events.length}:${session.events[session.events.length - 1]?.id}:${String(
@@ -704,6 +819,7 @@ export default function Ide() {
         'cell-free-book';
       const sessTitle = session?.title && session.title !== '新会话' ? session.title : '科研对话';
       setSaveNoteDraft({
+        sessionId: session?.id,
         turnId,
         title: defaultTitle,
         content: fullReplyText,
@@ -713,7 +829,7 @@ export default function Ide() {
         sourceLabel: `对话沉淀 · ${sessTitle}`,
       });
     },
-    [knowledgeOverview, session?.title],
+    [knowledgeOverview, session?.id, session?.title],
   );
 
   const confirmSaveNote = async () => {
@@ -727,7 +843,7 @@ export default function Ide() {
         topicId: saveNoteDraft.newTopicName.trim() ? undefined : saveNoteDraft.topicId,
         newTopicName: saveNoteDraft.newTopicName.trim() || undefined,
         tags: saveNoteDraft.tags,
-        sessionId: session?.id,
+        sessionId: saveNoteDraft.sessionId,
         sourceLabel: saveNoteDraft.sourceLabel,
       });
       if (res?.overview) setKnowledgeOverview(res.overview);
@@ -993,12 +1109,17 @@ export default function Ide() {
     );
   };
 
-  const newSession = () =>
-    work(async () => {
-      const s = await ide('/sessions', {projectId, permission});
-      setSessions((list) => [...list, s]);
-      setSessionId(s.id);
-    });
+  const createSession = async () => {
+    const scope = sessionScope.current;
+    const s = (await ide('/sessions', {projectId, permission})) as Session;
+    if (scope !== sessionScope.current || scope.deleted.has(s.id)) return;
+    scope.load++;
+    setSessions((list) => list.some((x) => x.id === s.id) ? list : [...list, s]);
+    if (!sessionId) setTask('');
+    setSessionId(s.id);
+    return s;
+  };
+  const newSession = () => work(async () => { await createSession(); });
 
   const switchPermission = (next: 'read-only' | 'workspace-write') => {
     setPermission(next);
@@ -1035,13 +1156,12 @@ export default function Ide() {
       try {
         let id = sessionId;
         if (!id) {
-          const s = await ide('/sessions', {projectId, permission});
-          setSessions((list) => (list.some((x) => x.id === s.id) ? list : [...list, s]));
-          setSessionId(s.id);
+          const s = await createSession();
+          if (!s) return;
           id = s.id;
         }
         const content = task;
-        setTask('');
+        if (sessionId) setTask('');
         await ide('/sessions/' + id + '/run', {text: content});
       } finally {
         sendingRef.current = false;
@@ -1207,7 +1327,7 @@ export default function Ide() {
           </div>
 
           <div className="sidebar-primary">
-            <button className="new-chat" onClick={newSession} disabled={!project}>
+            <button ref={newButton} className="new-chat" onClick={newSession} disabled={!project || busy}>
               <Plus size={15} />
               <span>新对话</span>
             </button>
@@ -1380,29 +1500,33 @@ export default function Ide() {
                 className="sidebar-head-action"
                 title="新建对话"
                 onClick={newSession}
-                disabled={!project}
+                disabled={!project || busy}
               >
                 <Plus size={13} />
               </button>
             </div>
             <div className="session-list">
               {sessions.map((s) => (
-                <button
-                  key={s.id}
-                  className={s.id === sessionId ? 'selected' : ''}
-                  onClick={() => setSessionId(s.id)}
-                  title={s.title}
-                >
-                  <span className={`session-dot ${s.status === 'running' ? 'running' : ''}`} />
-                  <div className="session-item-meta">
-                    <span className="session-item-title">{s.title}</span>
-                    {(s.status === 'running' || (s.actualPermission || s.permission) === 'read-only') && (
-                      <small>
-                        {s.status === 'running' ? '进行中' : perm(s.actualPermission || s.permission)}
-                      </small>
-                    )}
-                  </div>
-                </button>
+                <div key={s.id} className={s.id === sessionId ? 'session-row selected' : 'session-row'}>
+                  <button type="button" className="session-select" title={s.title}
+                    ref={s.id === sessionId ? selectedButton : null}
+                    aria-current={s.id === sessionId} onClick={() => setSessionId(s.id)}>
+                    <span className={`session-dot ${isActive(s) ? 'running' : ''}`} />
+                    <span className="session-item-meta">
+                      <span className="session-item-title">{s.title}</span>
+                      {(isActive(s) || ['read-only', 'readOnly'].includes(s.actualPermission || s.permission)) && (
+                        <small>
+                          {s.status === 'canceling' ? '停止中' : isActive(s) ? '进行中' : '只读'}
+                        </small>
+                      )}
+                    </span>
+                  </button>
+                  <button type="button" className="session-delete" aria-haspopup="dialog"
+                    title={isActive(s) ? '请先停止任务再删除' : '删除对话'}
+                    aria-label={`删除对话「${s.title}」`} onClick={() => setDeleteTargetId(s.id)}>
+                    <Trash2 size={15} />
+                  </button>
+                </div>
               ))}
               {!sessions.length && <p className="session-empty-hint">发送消息即可开启科研对话</p>}
             </div>
@@ -2294,6 +2418,11 @@ export default function Ide() {
             if (opened) setRootModal(false);
           }}
         />
+      )}
+
+      {deleteTarget && (
+        <DeleteSessionDialog target={deleteTarget} onCancel={() => setDeleteTargetId('')}
+          onDeleted={() => forgetSession(deleteTarget.id)} />
       )}
 
       {projectToDelete && (

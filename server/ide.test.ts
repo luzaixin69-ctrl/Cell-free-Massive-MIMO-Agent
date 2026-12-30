@@ -83,3 +83,89 @@ test('DELETE /api/ide/projects/:id removes only workbench metadata, cleans activ
   f.close();
  }
 });
+
+test('删除对话拒绝启动中、运行中与停止中的任务，清除回放并忽略迟到事件', async () => {
+  const f = fixture();
+  const hub = new EventHub();
+  const transport = new ProtocolFixture();
+  const agent = new CodexCodingAgent(f.files, hub, transport);
+  try {
+    const project = f.files.add(f.root);
+    const target = agent.create(project.id, 'workspace-write');
+    const other = agent.create(project.id, 'read-only');
+    const remove = () => agent.deleteSession(project.id, target.id);
+    const starting = agent.run(target.id, '临时对话消息');
+    assert.throws(remove, /请先停止/);
+    await starting;
+    assert.throws(remove, /请先停止/);
+    const threadId = target.threadId;
+    const delta = {method: 'item/agentMessage/delta', params: {threadId, itemId: 'a', delta: '临时回复'}};
+    transport.handler(delta);
+    transport.handler({...delta, params: {...delta.params, delta: '续写'}});
+    assert.equal(target.events.at(-1)?.text, '临时回复续写');
+    assert.deepEqual(hub.history.slice(-2).map((e) => e.text), ['临时回复', '续写']);
+    await agent.cancel(target.id);
+    assert.throws(remove, /请先停止/);
+    transport.handler({method: 'turn/completed', params: {threadId, turn: {status: 'interrupted'}}});
+    remove();
+    transport.handler(delta);
+    transport.handler({method: 'turn/started', params: {threadId, turn: {id: 'late'}}});
+    await assert.rejects(agent.run(target.id, '旧请求'), /不存在/);
+    assert.deepEqual(hub.history.filter((e) => e.sessionId === target.id).map((e) => e.type), ['session-deleted']);
+    assert.ok(hub.history.some((e) => e.sessionId === other.id));
+    assert.deepEqual(JSON.parse(readFileSync(join(f.files.data, 'sessions.json'), 'utf8')), [other]);
+    const reloaded = new CodexCodingAgent(f.files, new EventHub(), new ProtocolFixture());
+    assert.deepEqual(reloaded.sessions, [other]);
+    reloaded.close();
+  } finally {
+    agent.close();
+    f.close();
+  }
+});
+
+test('DELETE 单条对话校验项目归属，写入失败可重试，保留其他对话、知识卡、文件和设置', async () => {
+  const f = fixture();
+  const ide = createIde(f.files.data, f.root);
+  const app = express();
+  app.use('/api/ide', ide.router);
+  const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+    const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
+  });
+  try {
+    const p = ide.files.add(f.root);
+    const otherRoot = join(f.dir, 'other');
+    mkdirSync(otherRoot);
+    const q = ide.files.add(otherRoot);
+    const target = ide.agent.create(p.id, 'read-only');
+    const sibling = ide.agent.create(p.id, 'read-only');
+    const other = ide.agent.create(q.id, 'workspace-write');
+    const card = ide.knowledge.saveNote({title: '记录', content: '保留内容', sessionId: target.id});
+    const settings = join(f.files.data, 'model-settings.json');
+    writeFileSync(settings, '{"model":"fixture"}');
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/ide/sessions`;
+    const remove = (pid: string) => fetch(`${base}/${target.id}?projectId=${pid}`, {method: 'DELETE'});
+    assert.equal((await remove('')).status, 400);
+    assert.equal((await remove('missing')).status, 400);
+    assert.equal((await remove(q.id)).status, 404);
+    target.status = 'running';
+    assert.equal((await remove(p.id)).status, 409);
+    target.status = 'idle';
+    const data = ide.files.data;
+    ide.files.data = join(data, 'missing-directory');
+    assert.equal((await remove(p.id)).status, 500);
+    ide.files.data = data;
+    assert.equal(ide.agent.session(target.id), target);
+    assert.equal(ide.hub.history.some((e) => e.type === 'session-deleted'), false);
+    assert.equal((await remove(p.id)).status, 200);
+    assert.equal((await remove(p.id)).status, 404);
+    assert.deepEqual(await fetch(`${base}?projectId=${p.id}`).then((r) => r.json()), [sibling]);
+    assert.deepEqual(ide.agent.sessions, [sibling, other]);
+    assert.deepEqual(ide.knowledge.getOverview().notes, [card]);
+    assert.equal(readFileSync(settings, 'utf8'), '{"model":"fixture"}');
+    assert.equal(readFileSync(join(f.root, 'code.ts'), 'utf8'), 'export const value = 1;\n');
+  } finally {
+    ide.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    f.close();
+  }
+});

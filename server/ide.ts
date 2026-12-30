@@ -221,6 +221,18 @@ export function createIde(
   router.post('/sessions', (req, res) =>
     res.json(agent.create(req.body.projectId, req.body.permission || 'workspace-write')),
   );
+  router.delete('/sessions/:id', (req, res) => {
+    const {projectId} = req.query;
+    if (typeof projectId !== 'string' || !projectId.trim()) {
+      return res.status(400).json({error: '请选择对话所属的项目。'});
+    }
+    try {
+      agent.deleteSession(projectId, req.params.id);
+      res.json({ok: true});
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
   router.put('/sessions/:id/permission', (req, res) =>
     res.json(agent.setPermission(String(req.params.id), req.body.permission)),
   );

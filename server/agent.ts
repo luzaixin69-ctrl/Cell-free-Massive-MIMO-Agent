@@ -1,6 +1,6 @@
 import {spawn, execFileSync, type ChildProcessWithoutNullStreams} from 'node:child_process';
 import {createInterface} from 'node:readline';
-import {existsSync, readFileSync, writeFileSync} from 'node:fs';
+import {existsSync, readFileSync, renameSync, rmSync, writeFileSync} from 'node:fs';
 import {join, resolve, relative} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import type {ServerRequest, ThreadStartParams, TurnStartParams, ThreadItem} from './protocol.ts';
@@ -73,6 +73,7 @@ export interface CodingAgentAdapter {
   }>;
   login(): Promise<{url: string}>;
   create(projectId: string, permission: Permission): AgentSession;
+  deleteSession(projectId: string, id: string): void;
   setPermission(id: string, permission: Permission): AgentSession;
   run(id: string, text: string): Promise<void>;
   cancel(id: string): Promise<void>;
@@ -244,6 +245,8 @@ export class CodexCodingAgent implements CodingAgentAdapter {
   }
 
   private event(s: AgentSession, event: Record<string, unknown> & {type: string}) {
+    // A late callback (e.g. an interrupt response) must not repopulate SSE history.
+    if (!this.sessions.includes(s)) return;
     const e = this.hub.emit({...event, projectId: s.projectId, sessionId: s.id});
     if (e.type === 'agent-delta' && typeof e.itemId === 'string' && typeof e.text === 'string') {
       const last = s.events[s.events.length - 1];
@@ -267,15 +270,43 @@ export class CodexCodingAgent implements CodingAgentAdapter {
         }
       }
     }
-    s.events.push(e);
+    // Delta coalescing updates the stored copy, never the original replay event.
+    s.events.push(e.type === 'agent-delta' ? {...e} : e);
     if (s.events.length > 1500) s.events.splice(0, s.events.length - 1500);
     if (event.type !== 'agent-delta' && event.type !== 'command-output') this.save();
   }
 
   session(id: string) {
     const s = this.sessions.find((x) => x.id === id);
-    if (!s) throw Error('会话不存在。');
+    if (!s) throw Object.assign(Error('会话不存在。'), {status: 404});
     return s;
+  }
+
+  deleteSession(projectId: string, id: string) {
+    this.files.project(projectId);
+    const session = this.sessions.find((s) => s.projectId === projectId && s.id === id);
+    if (!session) throw Object.assign(Error('该项目中没有此对话。'), {status: 404});
+    if (
+      session.status !== 'idle' || this.starting.has(id) || this.apiAborts.has(id) ||
+      [...this.approvals.values()].some((approval) => approval.sessionId === id)
+    ) {
+      throw Object.assign(Error('对话任务尚未结束，请先停止任务，等待结束后再删除。'), {status: 409});
+    }
+
+    // Keep the check and replacement synchronous with run() and event writes.
+    const remaining = this.sessions.filter((s) => s !== session);
+    const target = join(this.files.data, 'sessions.json');
+    const temp = target + '.' + randomUUID() + '.tmp';
+    try {
+      writeFileSync(temp, JSON.stringify(remaining), {flag: 'wx'});
+      renameSync(temp, target);
+    } catch {
+      rmSync(temp, {force: true});
+      throw Object.assign(Error('无法保存本地对话列表，请检查磁盘空间和写入权限。'), {status: 500});
+    }
+    this.sessions = remaining;
+    if (session.threadId) this.activeThreads.delete(session.threadId);
+    this.hub.forgetSession(projectId, id);
   }
 
   create(projectId: string, permission: Permission): AgentSession {
@@ -1236,7 +1267,8 @@ export class CodexCodingAgent implements CodingAgentAdapter {
       }
       return;
     }
-    const s = this.sessions.find((x) => x.threadId === message.params?.threadId);
+    const threadId = message.params?.threadId;
+    const s = threadId ? this.sessions.find((x) => x.threadId === threadId) : undefined;
     if (message.id !== undefined) {
       const request = message as ServerRequest;
       if (!s) {

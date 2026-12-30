@@ -26,6 +26,11 @@ export class EventHub {
     }
   }
 
+  forgetSession(projectId: string, sessionId: string) {
+    this.history = this.history.filter((e) => e.projectId !== projectId || e.sessionId !== sessionId);
+    this.emit({type: 'session-deleted', projectId, sessionId});
+  }
+
   emit(event: Omit<IdeEvent, 'id' | 'at'>) {
     const full = {...event, id: ++this.sequence, at: new Date().toISOString()} as IdeEvent;
     this.history.push(full);

@@ -517,6 +517,9 @@ test('non-streaming JSON tool_calls, run_command approval, cancel during pending
       const s = await fetch(`${base}/sessions/${cancelSession.id}`).then((r) => r.json());
       return s.approvals?.[0] || null;
     });
+    const busyDelete = await fetch(`${base}/sessions/${cancelSession.id}?projectId=${proj.id}`, {method: 'DELETE'});
+    assert.equal(busyDelete.status, 409);
+    assert.match((await busyDelete.json()).error, /请先停止/);
     await fetch(`${base}/sessions/${cancelSession.id}/cancel`, {method: 'POST'});
     const canceled = await waitFor(async () => {
       const s = await fetch(`${base}/sessions/${cancelSession.id}`).then((r) => r.json());
