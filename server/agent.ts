@@ -8,7 +8,7 @@ import {officialProvider, officialServerArgs} from './protocol.ts';
 import {FileWorkspace, inside, safePath} from './files.ts';
 import {EventHub, type IdeEvent} from './events.ts';
 import {CodexAccount, loginFailure} from './codex-account.ts';
-import {childEnvironment, policyError, storageBusy, type CodexStorage} from './codex-storage.ts';
+import {childEnvironment, verifyCodexHome, storageBusy, type CodexStorage} from './codex-storage.ts';
 import {
   ToolsUnsupportedError,
   type ModelSettingsStore,
@@ -179,7 +179,8 @@ export class CodexTransport implements AgentTransport {
             clearTimeout(p.timer);
             this.pending.delete(m.id);
             if (m.error) {
-              const failure = p.method === 'account/login/start' && loginFailure(m.error.message);
+              const failure = (p.method === 'account/login/start' || p.method === 'account/read') &&
+                loginFailure(m.error.message, this.home ? 'private' : 'system');
               p.reject(Error(failure || '官方 Codex 请求失败，请检查登录状态或版本。'));
             } else p.resolve(m.result);
           }
@@ -192,8 +193,7 @@ export class CodexTransport implements AgentTransport {
           version: '0.2.0',
         },
       });
-      if (this.home && (typeof initialized?.codexHome !== 'string' ||
-          relative(this.home, initialized.codexHome) !== '')) throw Error(policyError);
+      if (this.home) verifyCodexHome(this.home, initialized?.codexHome);
       this.send({method: 'initialized', params: {}});
     })();
     const initializing = this.initialization;

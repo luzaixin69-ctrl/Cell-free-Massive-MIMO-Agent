@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import type {AgentTransport} from './agent.ts';
-import {policyError, storageError} from './codex-storage.ts';
+import {homeError, policyError, protocolError, storageError, type CodexStorage} from './codex-storage.ts';
 
 type LoginType = 'chatgpt' | 'chatgptDeviceCode';
 type Phase = 'pending' | 'verifying' | 'confirmed' | 'failed' | 'canceled' | 'expired';
@@ -15,16 +15,19 @@ type Attempt = {
 const lifetime = 5 * 60_000;
 const verificationWindow = 10_000;
 
-const readonlyError = '官方登录无法保存，凭据文件为只读。若本机共享目录冲突，可选择工作台独立存储重新授权。若已使用独立存储或只读由组织管理，请联系管理员。';
+const readonlyError = {
+  system: '本机原有存储的凭据文件只读，登录未保存。若非组织限制，请先切换并确认显示“工作台独立”后再授权。',
+  private: '工作台独立存储的凭据文件只读，登录未保存。请先检查独立目录是否可写，或联系管理员。',
+};
 const persistError = '官方登录无法保存到本机。请检查所选存储是否可用，或联系管理员。';
 type Completion = {success: boolean; failure?: string};
 
 // Classify errors at the boundary, never store or relay CLI error text.
-export function loginFailure(error: unknown) {
+export function loginFailure(error: unknown, storage: CodexStorage = 'system') {
   if (typeof error !== 'string') return;
-  if ([policyError, storageError, readonlyError, persistError].includes(error)) return error;
+  if ([policyError, protocolError, homeError, storageError, readonlyError[storage], persistError].includes(error)) return error;
   if (/managed policy|administrator|organization policy|forced_login_method|login method .*not allowed/i.test(error)) return policyError;
-  if (/read[ -]?only|EROFS/i.test(error)) return readonlyError;
+  if (/read[ -]?only|EROFS/i.test(error)) return readonlyError[storage];
   if (/persist_failed|credentials could not be saved|failed to (?:persist|save) credentials/i.test(error)) return persistError;
 }
 
@@ -33,7 +36,7 @@ export function loginFailure(error: unknown) {
 export async function readOfficialAccount(transport: AgentTransport) {
   let failure: string | undefined;
   const r = await transport.call('account/read', {refreshToken: false}).catch(e => {
-    failure = loginFailure(e?.message);
+    failure = loginFailure(e?.message, transport.storage);
     return undefined;
   });
   const requiresOpenaiAuth = typeof r?.requiresOpenaiAuth === 'boolean'
@@ -56,7 +59,7 @@ export async function readOfficialAccount(transport: AgentTransport) {
     ? '当前 Codex 提供方不使用 OpenAI 认证，无法核实 ChatGPT。请检查 CLI 是否允许使用官方 OpenAI 提供方，无需重复网页登录。'
     : issue === 'readFailed' ? failure || '无法读取官方 Codex 账号，请检查 CODEX_BIN 和本机服务连接后重新核实。'
     : issue === 'unknownResponse' ? '无法识别账号响应，请核对 Codex CLI 版本并重新核实。'
-    : issue === 'noAccount' ? '当前 Codex 存储尚未识别到登录，请使用本页的官方链接或设备码授权。'
+    : issue === 'noAccount' ? '当前 Codex 存储尚未识别到登录。'
     : '已识别本机官方登录。模型权限和额度以实际发送任务时的结果为准。';
   return {
     available: issue !== 'readFailed' && issue !== 'unknownResponse',
@@ -134,8 +137,12 @@ export class CodexAccount {
       return {id, url, userCode: device ? r.userCode as string : undefined};
     } catch (e) {
       if (loginId) this.stopRemote(loginId);
-      const failure = loginFailure((e as Error)?.message);
-      if (failure) throw Error(failure);
+      const failure = loginFailure((e as Error)?.message, this.transport.storage);
+      if (failure) {
+        this.attempt = {id: randomUUID(), type, expiresAt: Date.now(), phase: 'failed', message: failure};
+        this.changed();
+        throw Error(failure);
+      }
       throw Error(type === 'chatgptDeviceCode'
         ? '无法启动设备码授权。请检查 Codex 版本、网络及账号权限，或改用网页登录。'
         : '无法启动官方网页登录。请检查 Codex 版本、网络和本机回调端口，或尝试设备码。');
@@ -212,7 +219,7 @@ export class CodexAccount {
     if (method === 'account/login/completed') {
       const {loginId, success} = params ?? {};
       if (typeof loginId !== 'string' || !loginId || typeof success !== 'boolean') return;
-      const completion = {success, failure: loginFailure(params.error)};
+      const completion = {success, failure: loginFailure(params.error, this.transport.storage)};
       if (this.starting && this.starting.size < 16 && !this.starting.has(loginId)) this.starting.set(loginId, completion);
       else if (loginId === this.loginId) this.complete(completion);
     } else if (method === 'account/updated') {
@@ -259,7 +266,8 @@ export class CodexAccount {
         (chatgpt && this.attempt?.phase === 'failed' && this.verificationError)) {
       this.attempt = undefined;
     }
-    return {...snapshot, login: this.attempt};
+    const readOnly = this.attempt?.message === readonlyError[snapshot.storage ?? 'system'];
+    return {...snapshot, login: this.attempt, readOnly};
   }
 
   close() {

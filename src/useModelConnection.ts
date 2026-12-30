@@ -18,6 +18,7 @@ export type ModelStatus = {
   issue?: CodexStatus['issue'];
   accountType?: CodexStatus['accountType'];
   storage?: CodexStatus['storage'];
+  readOnly?: boolean;
 };
 
 export function useModelConnection(settingsOpen: boolean) {
@@ -88,11 +89,11 @@ export function useModelConnection(settingsOpen: boolean) {
           : start ? {type: action, storage: codex?.storage} : {id: login?.id, storage: codex?.storage}),
       });
       const result = await response.json();
-      if (!response.ok) throw Error(result.error || '无法启动官方授权，请重试。');
+      if (!response.ok) throw Error(result.error || (action === 'storage' ? '未能确认存储切换结果。' : '无法启动官方授权，请重试。'));
       if (start) setLink(result);
     } finally {
-      setAuthorizing(false);
       await refresh(true);
+      setAuthorizing(false);
     }
   };
 

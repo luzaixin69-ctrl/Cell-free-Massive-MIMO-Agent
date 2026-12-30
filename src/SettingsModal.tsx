@@ -95,10 +95,11 @@ export default function SettingsModal({
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ok: boolean; message: string; detail?: string; latencyMs?: number}>();
   const [formError, setFormError] = useState('');
+  const [switchError, setSwitchError] = useState('');
   const {model, codex, login, waiting, link, authorizing, refresh} = connection;
   const independent = codex?.storage === 'private';
   const usingCodexKey = codex?.accountType === 'apiKey';
-  const codexMessage = usingCodexKey
+  const codexMessage = usingCodexKey && !switchError && !codex?.readOnly
     ? '本机 Codex 正使用 API key，尚未识别 ChatGPT 订阅。要改用订阅，请通过官方链接或设备码授权，确认显示 ChatGPT 和套餐后再使用。'
     : codex?.message;
   const loginAction = async (action: Parameters<ModelConnection['authorize']>[0]) => {
@@ -108,12 +109,16 @@ export default function SettingsModal({
     )) return;
     if (action === 'api' && codex?.accountType === 'chatgpt' &&
         !window.confirm('这会将当前存储中的 Codex 从 ChatGPT 登录切换为后端 API key。确认切换吗？')) return;
+    if (codex?.readOnly && action !== 'storage' && action !== 'cancel' &&
+        !window.confirm('上次登录因凭据只读而未保存。已确认当前存储恢复可写，并在此存储重新授权吗？')) return;
     setFormError('');
     setTestResult(undefined);
     try {
       await connection.authorize(action);
+      if (action === 'storage') setSwitchError('');
     } catch (e) {
-      setFormError((e as Error).message);
+      if (action === 'storage') setSwitchError((e as Error).message);
+      else setFormError((e as Error).message);
     }
   };
 
@@ -205,6 +210,7 @@ export default function SettingsModal({
     try {
       if (mode === 'codex') {
         await refresh(true);
+        setSwitchError('');
         return;
       }
       setTestResult(await apiJson('/ide/settings/model/test', {
@@ -400,7 +406,7 @@ export default function SettingsModal({
                   </button>
                 </div>
 
-                {formError && <div className="tool-alert error">{formError}</div>}
+                {formError && formError !== login?.message && <div className="tool-alert error">{formError}</div>}
 
                 {connection.error && <div className="tool-alert error" role="alert">{connection.error}</div>}
                 {mode === 'codex' ? (
@@ -410,7 +416,8 @@ export default function SettingsModal({
                         <strong>登录存储 · {independent ? '工作台独立' : '本机原有'}</strong>
                         <small>{independent
                           ? '官方 CLI 在当前用户的工作台专用目录保存登录。可新建对话，原线程需切回原存储继续。'
-                          : '若官方页面提示凭据文件只读，可选择独立存储，再获取新的登录链接。组织限制请联系管理员。'}</small>
+                          : '若凭据只读，请先确认已切换到“工作台独立”再授权。组织限制请联系管理员。'}</small>
+                        {switchError && <div role="alert" className="tool-alert error">{switchError}</div>}
                         <button type="button" disabled={authorizing || waiting || busy || testing}
                           onClick={() => loginAction('storage')}>
                           {independent ? '切回本机原有存储' : '使用工作台独立存储'}
@@ -422,7 +429,7 @@ export default function SettingsModal({
                       {login?.phase !== 'verifying' && login?.message !== codexMessage && <p>{codexMessage}</p>}
                       {codex?.version && <small>{codex.version}</small>}
                     </div>
-                    {model.providerMode === 'openai-compatible' && (
+                    {model.providerMode === 'openai-compatible' && !switchError && !codex?.readOnly && (
                       <small>当前仍使用自定义 API。{codex?.accountType === 'chatgpt' ? '已识别 ChatGPT，无需重复登录。' : '核实授权后'}请点“保存并切换至 Codex 模式”，已保存的 API 配置会保留。</small>
                     )}
                     {login && (
@@ -447,6 +454,8 @@ export default function SettingsModal({
                             {login.phase === 'verifying' ? '停止核实' : '取消授权'}
                           </button>
                         </>
+                      ) : switchError || connection.error || !codex?.available ? (
+                        <small>请先确认存储可用，再点“重新核实授权”。切换失败时请勿向只读目录重复登录。</small>
                       ) : codex?.issue === 'providerMismatch' ? (
                         <small>请先解决提供方不匹配，再点“重新核实授权”。</small>
                       ) : (
@@ -465,7 +474,10 @@ export default function SettingsModal({
                         </>
                       )}
                     </div>
-                    <small>仅识别工作台的官方 Codex 连接。Orca 托管账号与系统登录可能不同。若浏览器回调失败，可尝试设备码，需 CLI 支持并在 ChatGPT 安全设置中启用，工作区账号需管理员允许。</small>
+                    <small>仅识别工作台的官方 Codex 连接。Orca 托管账号与系统登录可能不同。
+                      {!switchError && !codex?.readOnly && codex?.available &&
+                        '若浏览器回调失败，可尝试设备码，需 CLI 支持并在 ChatGPT 安全设置中启用，工作区账号需管理员允许。'}
+                    </small>
                   </div>
                 ) : (
                   <div className="provider-box">

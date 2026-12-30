@@ -273,12 +273,18 @@ export function createIde(
     res.json({canceled: agent.account.cancel(req.body?.id)});
   });
   router.post('/login/storage', async (req, res) => {
-    const scope = req.body?.storage;
-    if (scope !== 'system' && scope !== 'private') throw Error('无效的存储选择。');
-    if (req.body?.from !== transport.storage) throw Error('存储选择已变化，请刷新后重试。');
-    if (polishModel?.busy) throw Error(storageBusy);
-    await agent.selectStorage(scope);
-    res.json({storage: transport.storage});
+    try {
+      const scope = req.body?.storage;
+      if (scope !== 'system' && scope !== 'private') throw Error('无效的存储选择。');
+      if (req.body?.from !== transport.storage) throw Error('存储选择已变化，请刷新后重试。');
+      if (polishModel?.busy) throw Error(storageBusy);
+      await agent.selectStorage(scope);
+      res.json({storage: transport.storage});
+    } catch (e) {
+      const storage = transport.storage;
+      const current = storage === 'private' ? '工作台独立存储' : '本机原有存储';
+      res.status(400).json({storage, error: '切换失败，当前仍使用' + current + '。' + (e as Error).message});
+    }
   });
   router.get('/terminal', (req, res) => res.json(terminal.list(String(req.query.projectId))));
   router.post('/terminal', (req, res) =>

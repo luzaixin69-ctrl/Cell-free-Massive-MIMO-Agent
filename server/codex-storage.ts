@@ -1,32 +1,64 @@
-import {existsSync, lstatSync, mkdirSync, realpathSync, unlinkSync, writeFileSync} from 'node:fs';
+import {existsSync, lstatSync, mkdirSync, realpathSync, statSync, unlinkSync, writeFileSync} from 'node:fs';
 import {homedir} from 'node:os';
-import {join, relative, resolve} from 'node:path';
+import {isAbsolute, join, relative, resolve, win32} from 'node:path';
 import type {AgentTransport} from './agent.ts';
 import {inside} from './files.ts';
 
 export type CodexStorage = 'system' | 'private';
-export const policyError = '无法确认组织允许独立存储，或管理员限制了登录、提供方或凭据存储。请联系管理员核实，未更改现有登录。';
+export const policyError = '组织策略限制了本地使用、登录方式、提供方或凭据存储。请联系管理员核实。';
+export const protocolError = '无法通过 Codex 协议核实配置要求。请检查 CLI 版本和本机服务连接后重试。';
+export const homeError = '无法确认 Codex 实际使用了指定的独立目录，请检查 CLI 版本和目录设置。';
 export const storageError = '无法使用工作台独立目录。请检查本机用户目录是否可用、是否与项目重叠，或联系管理员。';
 export const storageBusy = '正在授权或执行任务，请等待结束再切换 Codex 存储。';
+
+// Rust's canonicalize may return a verbatim drive or UNC path. Never turn an
+// arbitrary device namespace or drive-relative path into a filesystem path.
+export function windowsHomePath(path: string) {
+  const plain = path.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\(?=[a-z]:\\)/i, '');
+  if (!/^(?:[a-z]:[\\/]|\\\\[^\\/?]+\\[^\\/]+)/i.test(plain) ||
+      plain.split(/[\\/]/).some(part => part === '.' || part === '..')) throw Error(homeError);
+  return win32.normalize(plain);
+}
+
+function localPath(path: string) {
+  return process.platform === 'win32' ? windowsHomePath(path) : path;
+}
+
+export function verifyCodexHome(expected: string, reported: unknown) {
+  if (typeof reported !== 'string' || !isAbsolute(reported)) throw Error(homeError);
+  try {
+    // Reject foreign paths (especially remote shares) before probing them.
+    if (relative(localPath(expected), localPath(reported))) throw Error();
+    const actual = localPath(realpathSync.native(reported));
+    if (relative(localPath(expected), actual)) throw Error();
+    // Windows can also host case-sensitive directories.
+    const a = lstatSync(expected, {bigint: true});
+    const b = statSync(reported, {bigint: true});
+    if (!a.isDirectory() || a.dev !== b.dev || a.ino !== b.ino) throw Error();
+  } catch {
+    throw Error(homeError);
+  }
+}
 
 export function privateCodexHome() {
   const user = homedir();
   const base = process.platform === 'win32'
     ? process.env.LOCALAPPDATA || join(user, 'AppData', 'Local')
     : user;
-  if (!inside(user, resolve(base))) throw Error(storageError);
-  return join(base, '.cell-free-workbench-codex');
+  if (!inside(localPath(user), localPath(resolve(base)))) throw Error(storageError);
+  return join(localPath(base), '.cell-free-workbench-codex');
 }
 
 // Do not load or copy credentials. Only the CLI creates and maintains its store.
 export function prepareHome(home: string, roots: string[]) {
   try {
-    if (roots.some(root => inside(root, home) || inside(home, root))) throw Error();
+    home = localPath(home);
+    if (roots.some(root => inside(localPath(root), home) || inside(home, localPath(root)))) throw Error();
     const parent = resolve(home, '..');
-    if (relative(parent, realpathSync.native(parent))) throw Error();
+    if (relative(parent, localPath(realpathSync.native(parent)))) throw Error();
     if (!existsSync(home)) mkdirSync(home, {mode: 0o700});
     const dir = lstatSync(home);
-    if (!dir.isDirectory() || dir.isSymbolicLink() || relative(home, realpathSync.native(home))) throw Error();
+    if (!dir.isDirectory() || dir.isSymbolicLink() || relative(home, localPath(realpathSync.native(home)))) throw Error();
     if (process.platform !== 'win32' && ((dir.mode & 0o077) || dir.uid !== process.getuid?.())) throw Error();
     return home;
   } catch {
@@ -44,14 +76,23 @@ export function childEnvironment(home: string, source: NodeJS.ProcessEnv = proce
 }
 
 async function checkPolicy(connection: AgentTransport) {
-  const result = await connection.call('configRequirements/read', {}).catch(() => undefined);
+  // Unit request: JSON.stringify must omit params, including on login rechecks.
+  const result = await connection.call('configRequirements/read', undefined).catch(e => {
+    throw Error(e?.message === homeError ? homeError : protocolError);
+  });
   const r = result?.requirements;
   if (r === null) return;
-  if (!r || typeof r !== 'object' || Array.isArray(r) || r.allowLocal === false ||
-      r.cliAuthCredentialsStore || r.chatgptBaseUrl ||
-      (r.modelProvider && r.modelProvider !== 'openai') ||
-      (r.allowedModelProviders != null && (!Array.isArray(r.allowedModelProviders) || !r.allowedModelProviders.includes('openai'))) ||
-      (r.allowedLoginMethods != null && (!Array.isArray(r.allowedLoginMethods) || !r.allowedLoginMethods.includes('chatgpt')))) {
+  const invalidList = (v: unknown) => v != null && (!Array.isArray(v) || v.some(x => typeof x !== 'string'));
+  if (!r || typeof r !== 'object' || Array.isArray(r) ||
+      (r.allowLocal !== undefined && typeof r.allowLocal !== 'boolean') ||
+      invalidList(r.allowedModelProviders) || invalidList(r.allowedLoginMethods) ||
+      [r.cliAuthCredentialsStore, r.chatgptBaseUrl, r.modelProvider].some(v => v != null && typeof v !== 'string')) {
+    throw Error(protocolError);
+  }
+  if (r.allowLocal === false || r.cliAuthCredentialsStore != null || r.chatgptBaseUrl != null ||
+      (r.modelProvider != null && r.modelProvider !== 'openai') ||
+      (r.allowedModelProviders != null && !r.allowedModelProviders.includes('openai')) ||
+      (r.allowedLoginMethods != null && !r.allowedLoginMethods.includes('chatgpt'))) {
     throw Error(policyError);
   }
 }
@@ -83,7 +124,8 @@ export class WorkbenchCodex implements AgentTransport {
 
   assertProject(root: string) {
     if (this.storage !== 'private' && !this.switching) return;
-    const home = this.home();
+    const home = localPath(this.home());
+    root = localPath(root);
     if (inside(root, home) || inside(home, root)) throw Error(storageError);
   }
 
@@ -134,7 +176,8 @@ export class WorkbenchCodex implements AgentTransport {
       this.install(candidate);
     } catch (e) {
       candidate?.close();
-      throw Error((e as Error).message === policyError ? policyError : storageError);
+      const message = (e as Error)?.message;
+      throw Error([policyError, protocolError, homeError].includes(message) ? message : storageError);
     } finally {
       this.switching = false;
     }
