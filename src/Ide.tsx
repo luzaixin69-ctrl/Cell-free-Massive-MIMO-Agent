@@ -3,18 +3,23 @@ import {
   AlertTriangle,
   ArrowLeft,
   ArrowUp,
+  BookMarked,
   BookOpen,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
   Copy,
+  File,
   FileCode2,
   FileSearch,
   FileText,
+  Folder,
   FolderOpen,
   FolderSearch,
   Image as ImageIcon,
+  Layers,
   Loader2,
   Lock,
   Maximize2,
@@ -24,6 +29,7 @@ import {
   PanelRight,
   Pencil,
   Plus,
+  RefreshCw,
   Search,
   Settings,
   ShieldAlert,
@@ -38,6 +44,13 @@ import {
 import DirectoryPicker from './DirectoryPicker';
 import {CodeEditor, FileDiff} from './editor';
 import {shouldSubmitOnEnter} from './composer-keys';
+import {
+  classifyFileKind,
+  filterFileTree,
+  partitionDirectoryEntries,
+  splitFileNameForDisplay,
+  type FileTreeEntry,
+} from './file-tree';
 import {
   buildConversationTurns,
   formatTurnClock,
@@ -56,7 +69,7 @@ import {applyUiPreferences, loadUiPreferences, type UiPreferences} from './theme
 import './ide.css';
 
 type Project = {id: string; name: string; root: string};
-type Entry = {name: string; path: string; directory: boolean; blocked: boolean};
+type Entry = FileTreeEntry;
 type FileTab = {path: string; content: string; disk: string; version: string};
 type Event = {id: number; at: string; type: string; projectId: string; sessionId?: string; [key: string]: any};
 type Session = {
@@ -98,6 +111,9 @@ export default function Ide() {
   const [projectId, setProjectId] = useState('');
   const [trees, setTrees] = useState<Record<string, Entry[]>>({});
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [expandedArtifacts, setExpandedArtifacts] = useState<Set<string>>(new Set());
+  const [fileSearch, setFileSearch] = useState('');
+  const [refreshingTree, setRefreshingTree] = useState(false);
   const [tabs, setTabs] = useState<FileTab[]>([]);
   const [activePath, setActivePath] = useState('');
   const [revealLine, setRevealLine] = useState<{line: number; seq: number} | undefined>();
@@ -141,6 +157,7 @@ export default function Ide() {
   const stickToBottomRef = useRef(true);
   const tabsRef = useRef<FileTab[]>([]);
   const expandedRef = useRef<Set<string>>(new Set());
+  const prefetchedSearchProjectRef = useRef<string>('');
   const composingRef = useRef(false);
   const lastCompositionEndRef = useRef(0);
   const sendingRef = useRef(false);
@@ -247,6 +264,9 @@ export default function Ide() {
     setActivePath('');
     setPreview(undefined);
     setExpanded(new Set());
+    setExpandedArtifacts(new Set());
+    setFileSearch('');
+    prefetchedSearchProjectRef.current = '';
     setTrees({});
     setSessions([]);
     setSessionId('');
@@ -669,28 +689,197 @@ export default function Ide() {
       setExpanded((s) => new Set(s).add(entry.path));
     });
 
-  const renderTree = (path = '', depth = 0): React.ReactNode =>
-    (trees[path] || []).map((e) => (
-      <div key={e.path}>
+  const filteredTree = useMemo(() => filterFileTree(trees, fileSearch), [trees, fileSearch]);
+
+  useEffect(() => {
+    const q = fileSearch.trim();
+    if (!projectId || sidebarTab !== 'files' || !q) return;
+    if (prefetchedSearchProjectRef.current === projectId) return;
+    const rootEntries = trees[''];
+    if (!rootEntries) return;
+    prefetchedSearchProjectRef.current = projectId;
+    const skipDirs = new Set(['dist', 'build', 'tools', 'node_modules', '__pycache__']);
+    const pendingDirs = rootEntries
+      .filter(
+        (e) =>
+          e.directory &&
+          !e.blocked &&
+          !Object.prototype.hasOwnProperty.call(trees, e.path) &&
+          !skipDirs.has(e.name.toLowerCase()),
+      )
+      .slice(0, 15);
+    if (pendingDirs.length === 0) return;
+
+    let cancelled = false;
+    void Promise.all(
+      pendingDirs.map(async (dir) => {
+        try {
+          const list = (await ide(
+            '/tree?projectId=' + projectId + '&path=' + encodeURIComponent(dir.path),
+          )) as Entry[];
+          return [dir.path, list] as const;
+        } catch {
+          return null;
+        }
+      }),
+    ).then((results) => {
+      if (cancelled) return;
+      const additions: Record<string, Entry[]> = {};
+      let added = false;
+      for (const item of results) {
+        if (!item) continue;
+        additions[item[0]] = item[1];
+        added = true;
+      }
+      if (added) {
+        setTrees((prev) => ({...prev, ...additions}));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [fileSearch, projectId, sidebarTab, trees]);
+
+  const toggleArtifactsGroup = (dirPath: string) => {
+    setExpandedArtifacts((prev) => {
+      const next = new Set(prev);
+      if (next.has(dirPath)) next.delete(dirPath);
+      else next.add(dirPath);
+      return next;
+    });
+  };
+
+  const renderEntryRow = (e: Entry, depth: number, isArtifact = false): React.ReactNode => {
+    const isDirExpanded = e.directory
+      ? filteredTree.active
+        ? filteredTree.autoExpandedDirs.has(e.path) || expanded.has(e.path)
+        : expanded.has(e.path)
+      : false;
+    const {stem, ext} = splitFileNameForDisplay(e.name, e.directory);
+    const tooltip = e.path === e.name ? `${e.name}（./${e.path}）` : `${e.name} · ${e.path}`;
+    return (
+      <div className="tree-node" key={e.path}>
         <button
-          className={'tree-entry ' + (activePath === e.path ? 'selected' : '')}
-          style={{paddingLeft: 12 + depth * 15}}
+          type="button"
+          className={
+            'tree-entry' +
+            (e.directory ? ' is-directory' : '') +
+            (isArtifact ? ' is-artifact' : '') +
+            (activePath === e.path ? ' selected' : '')
+          }
+          style={{paddingLeft: 8 + depth * 14}}
           onClick={() => toggle(e)}
-          title={e.path}
+          title={tooltip}
           disabled={e.blocked}
+          aria-expanded={e.directory ? isDirExpanded : undefined}
         >
-          <span className="tree-arrow">
-            {e.directory ? (expanded.has(e.path) ? '⌄' : '›') : ' '}
+          <span className="tree-chevron" aria-hidden="true">
+            {e.directory ? (
+              isDirExpanded ? (
+                <ChevronDown size={13} />
+              ) : (
+                <ChevronRight size={13} />
+              )
+            ) : null}
           </span>
-          <span className={e.directory ? 'folder-icon' : 'file-symbol'}>
-            {e.directory ? '▱' : fileGlyph(e.name)}
+          <span
+            className={
+              'tree-icon ' +
+              (e.directory
+                ? isDirExpanded
+                  ? 'icon-folder is-open'
+                  : 'icon-folder'
+                : 'icon-' + classifyFileKind(e.name))
+            }
+            aria-hidden="true"
+          >
+            {e.directory ? (
+              isDirExpanded ? (
+                <FolderOpen size={14.5} />
+              ) : (
+                <Folder size={14.5} />
+              )
+            ) : (
+              <FileTypeIcon name={e.name} size={14.5} />
+            )}
           </span>
-          <span>{e.name}</span>
-          {e.blocked && <small>链接</small>}
+          <span className="tree-name">
+            <span className="tree-name-stem">{stem}</span>
+            {ext && <span className="tree-name-ext">{ext}</span>}
+          </span>
+          {e.blocked && <small className="tree-blocked-tag">链接</small>}
         </button>
-        {expanded.has(e.path) && renderTree(e.path, depth + 1)}
+        {e.directory && isDirExpanded && (
+          <div
+            className="tree-children"
+            style={{'--guide-depth': depth} as React.CSSProperties}
+          >
+            {renderTree(e.path, depth + 1)}
+          </div>
+        )}
       </div>
-    ));
+    );
+  };
+
+  const renderTree = (path = '', depth = 0): React.ReactNode => {
+    const entries = filteredTree.active
+      ? filteredTree.entriesByDir[path] || []
+      : trees[path] || [];
+    if (entries.length === 0) {
+      if (depth > 0 && !filteredTree.active && Object.prototype.hasOwnProperty.call(trees, path)) {
+        return (
+          <div className="tree-empty-dir" style={{paddingLeft: 8 + depth * 14 + 20}}>
+            空目录
+          </div>
+        );
+      }
+      return null;
+    }
+
+    const {primary, artifacts} = partitionDirectoryEntries(entries);
+    const isArtifactsOpen = filteredTree.active
+      ? filteredTree.autoExpandedArtifactDirs.has(path) || expandedArtifacts.has(path)
+      : expandedArtifacts.has(path);
+
+    return (
+      <>
+        {primary.map((e) => renderEntryRow(e, depth, false))}
+        {artifacts.length > 0 && (
+          <div className="tree-node tree-artifact-node" key={`${path || '__root__'}::artifacts`}>
+            <button
+              type="button"
+              className={'tree-entry tree-artifact-group' + (isArtifactsOpen ? ' is-open' : '')}
+              style={{paddingLeft: 8 + depth * 14}}
+              onClick={() => toggleArtifactsGroup(path)}
+              aria-expanded={isArtifactsOpen}
+              title={
+                isArtifactsOpen
+                  ? '收起 LaTeX 编译产物与备份文件'
+                  : '展开 LaTeX 编译产物与备份文件（仅视觉分组，不删除文件）'
+              }
+            >
+              <span className="tree-chevron" aria-hidden="true">
+                {isArtifactsOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              </span>
+              <span className="tree-icon icon-artifact-group" aria-hidden="true">
+                <Layers size={14} />
+              </span>
+              <span className="tree-name tree-artifact-label">编译产物</span>
+              <span className="tree-artifact-count">({artifacts.length})</span>
+            </button>
+            {isArtifactsOpen && (
+              <div
+                className="tree-children"
+                style={{'--guide-depth': depth} as React.CSSProperties}
+              >
+                {artifacts.map((a) => renderEntryRow(a, depth + 1, true))}
+              </div>
+            )}
+          </div>
+        )}
+      </>
+    );
+  };
 
   const newSession = () =>
     work(async () => {
@@ -1007,29 +1196,82 @@ export default function Ide() {
             )}
           </div>
 
-          <div className="pane-heading files-heading">
-            <span>{project ? project.name : '项目文件'}</span>
-            <button
-              title="刷新文件树"
-              onClick={() =>
-                work(async () => {
-                  setTrees({'': await ide('/tree?projectId=' + projectId)});
+          <div className="files-header">
+            <span className="files-header-title" title={project ? project.root : '项目文件'}>
+              {project ? project.name : '项目文件'}
+            </span>
+            <div className="files-header-actions">
+              <button
+                type="button"
+                className="files-header-btn"
+                title="收起全部目录与分组"
+                aria-label="收起全部目录与分组"
+                disabled={!project || (expanded.size === 0 && expandedArtifacts.size === 0)}
+                onClick={() => {
                   setExpanded(new Set());
-                })
-              }
-              disabled={!project}
-            >
-              ↻
-            </button>
-          </div>
-          {project && sidebarTab === 'files' && (
-            <div className="root-caption" title={project.root}>
-              {project.root}
+                  setExpandedArtifacts(new Set());
+                }}
+              >
+                <ChevronsDownUp size={14} />
+              </button>
+              <button
+                type="button"
+                className="files-header-btn"
+                title="刷新文件树"
+                aria-label="刷新文件树"
+                onClick={() => {
+                  if (!projectId || refreshingTree) return;
+                  setRefreshingTree(true);
+                  prefetchedSearchProjectRef.current = '';
+                  void refreshFileTree(projectId).finally(() => setRefreshingTree(false));
+                }}
+                disabled={!project || refreshingTree}
+              >
+                <RefreshCw size={13.5} className={refreshingTree ? 'spin' : ''} />
+              </button>
             </div>
-          )}
+          </div>
+          <div className="file-search-wrap">
+            <div className="file-search-box">
+              <Search size={13} className="file-search-icon" aria-hidden="true" />
+              <input
+                type="text"
+                className="file-search-input"
+                value={fileSearch}
+                onChange={(e) => setFileSearch(e.target.value)}
+                placeholder="搜索文件…"
+                aria-label="搜索项目文件"
+                disabled={!project}
+              />
+              {fileSearch && (
+                <button
+                  type="button"
+                  className="file-search-clear"
+                  onClick={() => setFileSearch('')}
+                  title="清空搜索"
+                  aria-label="清空搜索"
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </div>
+          </div>
           <div className="file-tree">
             {project ? (
-              renderTree()
+              filteredTree.active && (filteredTree.entriesByDir[''] || []).length === 0 ? (
+                <div className="tree-search-empty">
+                  <span>未找到匹配「{fileSearch.trim()}」的文件</span>
+                  <button
+                    type="button"
+                    className="tree-search-reset"
+                    onClick={() => setFileSearch('')}
+                  >
+                    清空搜索
+                  </button>
+                </div>
+              ) : (
+                renderTree()
+              )
             ) : (
               <div className="explorer-empty">
                 打开一个本机目录
@@ -1541,7 +1783,14 @@ export default function Ide() {
                           setPreview(undefined);
                         }}
                       >
-                        <span className="file-symbol">{fileGlyph(t.path)}</span>
+                        <span
+                          className={
+                            'file-symbol icon-' + classifyFileKind(t.path.split('/').pop() || t.path)
+                          }
+                          aria-hidden="true"
+                        >
+                          <FileTypeIcon name={t.path.split('/').pop() || t.path} size={14} />
+                        </span>
                         <span>{t.path.split('/').pop()}</span>
                         {t.content !== t.disk && <span className="dirty-dot">●</span>}
                         <span
@@ -1933,25 +2182,25 @@ export default function Ide() {
   );
 }
 
-function fileGlyph(name: string) {
-  const ext = name.split('.').pop()?.toLowerCase();
-  return ext === 'ts' || ext === 'tsx'
-    ? 'TS'
-    : ext === 'js'
-      ? 'JS'
-      : ext === 'py'
-        ? 'Py'
-        : ext === 'md'
-          ? 'M↓'
-          : ext === 'tex'
-            ? 'TeX'
-            : ext === 'bib'
-              ? 'Bib'
-              : ext === 'fig'
-                ? 'Fig'
-                : ext === 'pdf'
-                  ? 'PDF'
-                  : '≡';
+function FileTypeIcon({name, size = 14.5}: {name: string; size?: number}) {
+  const kind = classifyFileKind(name);
+  switch (kind) {
+    case 'tex':
+    case 'pdf':
+    case 'doc':
+      return <FileText size={size} strokeWidth={1.85} />;
+    case 'bib':
+      return <BookMarked size={size} strokeWidth={1.85} />;
+    case 'figure':
+    case 'image':
+      return <ImageIcon size={size} strokeWidth={1.85} />;
+    case 'script':
+    case 'code':
+      return <FileCode2 size={size} strokeWidth={1.85} />;
+    case 'artifact':
+    default:
+      return <File size={size} strokeWidth={1.75} />;
+  }
 }
 
 function UnifiedDiffView({diff}: {diff: string}) {
