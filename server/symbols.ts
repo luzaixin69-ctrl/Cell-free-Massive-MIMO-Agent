@@ -4,7 +4,9 @@ import {randomUUID} from 'node:crypto';
 import {FileWorkspace, inside, safePath, sensitive} from './files.ts';
 import {LocalResearchDb} from './local-db.ts';
 import {stripCommentsExact} from './acronyms.ts';
-import {estimateTokenCount} from './knowledge.ts';
+import {delimitedMath, maskMath, mathFragments} from '../src/symbol-math.ts';
+import {cacheKey, localChinese, parseTranslations, translated, translationBatch, type TranslationCache} from './symbol-translation.ts';
+import {estimateTokenCount, type KnowledgeModelRunner} from './knowledge.ts';
 
 export type SymbolCategory = 'scalar' | 'vector' | 'matrix' | 'set' | 'operator' | 'macro' | 'other';
 export type SymbolSource = 'table' | 'prose' | 'macro' | 'manual';
@@ -14,6 +16,7 @@ export type SymbolLocation = {
   line: number;
   snippet: string;
   meaning?: string;
+  meaningZh?: string;
   rawSymbol?: string;
 };
 
@@ -22,6 +25,8 @@ export type MathSymbolItem = {
   symbol: string;
   canonicalKey: string;
   meaning: string;
+  meaningZh?: string;
+  zhSource?: 'original' | 'manual' | 'model' | 'local';
   dimension?: string;
   category: SymbolCategory;
   source: SymbolSource;
@@ -76,6 +81,7 @@ export type ProjectSymbolsReport = {
   unitIssues: UnitIssue[];
   injectIntoAgent: boolean;
   estimatedInjectTokens: number;
+  translation: {missing: number; batchSize: number; estimatedInputTokens: number};
   summary: {
     totalSymbols: number;
     confirmedSymbols: number;
@@ -262,8 +268,8 @@ function lineSnippet(lines: string[], line: number): string {
  */
 export function normalizeSymbolLatex(raw: string): string {
   let s = raw.trim();
-  s = s.replace(/^\$+|\$+$/g, '').trim();
-  s = s.replace(/^\\\(|\\\)$/g, '').trim();
+  const [part] = delimitedMath(s);
+  if (part?.start === 0 && part.end === s.length) s = part.latex.trim();
   // Strip outer braces if redundant
   while (s.startsWith('{') && s.endsWith('}') && isBalancedBraces(s.slice(1, -1))) {
     s = s.slice(1, -1).trim();
@@ -398,21 +404,21 @@ function splitSymbolAndDimension(rawMath: string): {symbol: string; dimension?: 
   let dimension: string | undefined;
 
   // Handle membership / distribution / inequality annotations like `\in \mathbb{C}^{...}`, `\sim \mathcal{CN}(...)`, `> 0`
-  const relMatch = /^(.+?)\s*(\\in\b|\\sim\b|\\subseteq\b|\\subset\b|>|<|\\ge\b|\\le\b|\\succeq\b)(.+)$/.exec(expr);
-  if (relMatch) {
+  const relMatch = /^(.+?)\s*(\\in\b|\\sim\b|\\subseteq\b|\\subset\b|>|<|\\geq?\b|\\leq?\b|\\succeq\b)(.+)$/.exec(expr);
+  if (relMatch && isBalancedBraces(relMatch[1]) && isBalancedBraces(relMatch[3])) {
     expr = relMatch[1].trim();
-    dimension = `${relMatch[2]} ${relMatch[3].trim()}`.replace(/\s+/g, ' ').slice(0, 80);
+    dimension = `${relMatch[2]} ${relMatch[3].trim()}`.replace(/\s+/g, ' ');
   }
 
   // Handle definition equation like `P_k = S_k + I_k` or `\boldsymbol X = \{\boldsymbol x_m\}`
   const eqIdx = expr.indexOf('=');
-  if (eqIdx > 0) {
+  if (eqIdx > 0 && isBalancedBraces(expr.slice(0, eqIdx))) {
     const lhs = expr.slice(0, eqIdx).trim();
     const rhs = expr.slice(eqIdx + 1).trim();
     if (lhs.length > 0 && lhs.length <= 42) {
       expr = lhs;
       if (!dimension && rhs.length <= 60 && /\\mathbb|\\mathcal|\[|\]/.test(rhs)) {
-        dimension = `= ${rhs}`.slice(0, 80);
+        dimension = `= ${rhs}`;
       }
     }
   }
@@ -425,7 +431,7 @@ function splitSymbolAndDimension(rawMath: string): {symbol: string; dimension?: 
 }
 
 function isPlausibleMathSymbol(sym: string): boolean {
-  if (!sym || sym.length > 48) return false;
+  if (!sym || sym.length > 48 || !isBalancedBraces(sym)) return false;
   if (/^\d+(\.\d+)?$/.test(sym)) return false;
   if (/[=<>+]|\\sum|\\prod|\\int|\\frac|\\begin|\\end|\\cite|\\ref|\\eqref/.test(sym)) return false;
   // Must contain at least one letter or Greek command
@@ -438,27 +444,23 @@ function isPlausibleMathSymbol(sym: string): boolean {
 }
 
 function cleanMeaningText(raw: string): string {
-  let s = raw
+  const {masked, restore} = maskMath(raw);
+  let s = masked
     .replace(/\\(?:cite|citep|citet|ref|eqref|pageref)\s*(?:\[[^\]]*\])?\{[^}]*\}/g, '')
-    .replace(/\\(?:textit|textbf|emph|textrm|mathrm)\{([^}]*)\}/g, '$1')
+    .replace(/\\(?:textit|textbf|emph|textrm)\{([^}]*)\}/g, '$1')
     .replace(/~/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  // Trim at natural sentence boundary if too long
   s = s.replace(/^[:;,.\-–—\s]+/, '').replace(/[,;:\s]+$/, '').trim();
-  if (s.length > 150) {
-    const cut = s.lastIndexOf(' ', 145);
-    s = s.slice(0, cut > 80 ? cut : 145).trim() + '…';
-  }
-  return s;
+  return restore(s);
 }
 
 /**
  * Distribute comma/and-separated table description across multiple symbols when counts match cleanly.
  */
 function distributeTableDescription(symbols: string[], desc: string): string[] {
-  const clean = cleanMeaningText(desc);
-  if (symbols.length <= 1) return [clean];
+  const {masked: clean, restore} = maskMath(cleanMeaningText(desc));
+  if (symbols.length <= 1) return [restore(clean)];
 
   // Try splitting e.g. "APs, antennas per AP, users, and surface elements" -> 4 items
   // or "Direct and AP--surface channels" -> 2 items
@@ -479,9 +481,9 @@ function distributeTableDescription(symbols: string[], desc: string): string[] {
   }
 
   if (parts.length === symbols.length) {
-    return parts;
+    return parts.map(restore);
   }
-  return symbols.map(() => clean);
+  return symbols.map(() => restore(clean));
 }
 
 type RawCandidate = {
@@ -512,9 +514,7 @@ function extractFromNotationTables(
       /notation|symbol|variable|parameter|符号|参数|变量/i.test(contextBefore) ||
       /symbol\s*&|notation\s*&|符号\s*&|变量\s*&/i.test(body.slice(0, 260));
 
-    // Split rows by `\\`
-    const rowRe = /([^\n]*?)(?:\\\\|\n\\bottomrule|\n\\end)/g;
-    // Better: split by `\\` tracking offset
+    // Split by `\\` tracking offset
     let cursor = 0;
     const rows: Array<{text: string; offset: number}> = [];
     const parts = body.split(/\\\\(?:\s*\[[^\]]*\])?/);
@@ -525,6 +525,7 @@ function extractFromNotationTables(
     }
 
     const rowCandidates: RawCandidate[] = [];
+    let dimColumn = -1;
     for (const row of rows) {
       const stripped = row.text
         .replace(/\\(?:toprule|midrule|bottomrule|hline|cline\{[^}]*\}|hhline\{[^}]*\}|addlinespace)(?:\[[^\]]*\])?/g, '')
@@ -537,11 +538,15 @@ function extractFromNotationTables(
       const col0 = cols[0];
       const col1 = cols[1];
       if (!col0 || !col1) continue;
-      if (/^(?:\\textbf\{)?(?:symbol|notation|variable|parameter|reference|符号|参数)/i.test(col0)) continue;
+      if (/^(?:\\textbf\{)?(?:symbol|notation|variable|parameter|reference|符号|参数)/i.test(col0)) {
+        dimColumn = cols.findIndex(col => /dimension|size|domain|range|维度|取值/i.test(col));
+        continue;
+      }
 
-      // Column 0 should contain math `$...$`
-      const mathSegments = [...col0.matchAll(/\$([^$]+)\$/g)].map((m) => m[1].trim()).filter(Boolean);
-      if (mathSegments.length === 0) continue;
+      const mathSegments = delimitedMath(col0).map(part => part.latex.trim());
+      if (!mathSegments.length && hasNotationCue && mathFragments(col0).some(p => p.start === 0 && p.end === col0.length)) {
+        mathSegments.push(col0);
+      }
 
       const expandedSymbols: Array<{symbol: string; dimension?: string}> = [];
       for (const seg of mathSegments) {
@@ -554,14 +559,14 @@ function extractFromNotationTables(
 
       const meanings = distributeTableDescription(
         expandedSymbols.map((x) => x.symbol),
-        col1,
+        dimColumn === 1 ? cols[2] || '' : col1,
       );
-      const line = lineAtOffset(cleaned, row.offset + Math.max(0, row.text.indexOf('$')));
+      const line = lineAtOffset(cleaned, row.offset + Math.max(0, row.text.indexOf(col0)));
       for (let k = 0; k < expandedSymbols.length; k++) {
         if (!meanings[k]) continue;
         rowCandidates.push({
           symbol: expandedSymbols[k].symbol,
-          dimension: expandedSymbols[k].dimension,
+          dimension: expandedSymbols[k].dimension || cols[dimColumn] || undefined,
           meaning: meanings[k],
           source: 'table',
           file,
@@ -574,7 +579,6 @@ function extractFromNotationTables(
     if (hasNotationCue || rowCandidates.length >= 3) {
       results.push(...rowCandidates);
     }
-    void rowRe;
   }
 
   return results;
@@ -587,31 +591,46 @@ function extractFromProse(
 ): RawCandidate[] {
   const results: RawCandidate[] = [];
 
-  // 1. Standard English prose definitions:
+  // Protect decimal points, commas and TeX groups inside formulas from prose rules.
+  // Offsets in the masked text still have the original line numbers.
+  const parts = mathFragments(cleaned);
+  let cursor = 0;
+  const source = cleaned;
+  cleaned = parts.map(({start, end}, i) => {
+    const part = source.slice(cursor, start) + '$' + i + '$' + (source.slice(start, end).match(/\n/g) || []).join('');
+    cursor = end;
+    return part;
+  }).join('') + source.slice(cursor);
+  const latex = (id: string) => parts[Number(id)]?.latex ?? '';
+  const restore = (s: string) => s.replace(/\$(\d+)\$/g, (m, i) => {
+    const part = parts[Number(i)];
+    return part ? source.slice(part.start, part.end) : m;
+  });
+
+  // Standard English and Chinese prose definitions:
   // "where $X$ denotes/is/represents ...", "let $X$ be/denote ...", ", and $X$ is ..."
   const patterns: RegExp[] = [
-    /(?:\bwhere\b|\blet\b|\bhere\b|,\s*(?:and\s+)?)\s*\$([^$\n]{1,120})\$\s+(?:denotes?|represents?|is|are|indicates?|collects?|gives?|stands?\s+for|controls?|selects?|models?|quantifies?|measures?|specifies?|be)\s+(?:the\s+|a\s+|an\s+)?([^.;\n]{4,160})/gi,
-    /(?:\bdefine\b|\bdenote\b)\s+\$([^$\n]{1,120})\$\s+(?:as|to\s+be)\s+(?:the\s+|a\s+|an\s+)?([^.;\n]{4,160})/gi,
-    /\b(?:the\s+)?([A-Za-z][A-Za-z0-9\s\-]{3,60}?)\s+\$([^$\n]{1,100})\$\s+(?:satisfies?|obeys?|captures?|models?|contains?|stacks?)\b/gi,
-    /(?:其中|令|记|设|这里)\s*\$([^$\n]{1,120})\$\s*(?:表示|代表|为|是|指|定义为)\s*([^。；;\n]{2,120})/g,
+    /(?:\bwhere\b|\blet\b|\bhere\b|,\s*(?:and\s+)?)\s*\$(\d+)\$\s+(?:denotes?|represents?|is|are|indicates?|collects?|gives?|stands?\s+for|controls?|selects?|models?|quantifies?|measures?|specifies?|be)\s+(?:the\s+|a\s+|an\s+)?([^.;\n]{3,600})/gi,
+    /(?:\bdefine\b|\bdenote\b)\s+\$(\d+)\$\s+(?:as|to\s+be)\s+(?:the\s+|a\s+|an\s+)?([^.;\n]{3,600})/gi,
+    /(?:其中|令|记|设|这里)\s*\$(\d+)\$\s*(?:表示|代表|为|是|指|定义为)\s*([^。；;\n]{2,120})/g,
   ];
 
-  // Pattern 0, 1, 3: symbol in group 1, meaning in group 2
-  for (const patIdx of [0, 1, 3]) {
-    const re = patterns[patIdx];
+  // Symbol in group 1, meaning in group 2.
+  for (const re of patterns) {
     let m: RegExpExecArray | null;
     while ((m = re.exec(cleaned)) !== null) {
-      const rawMath = m[1];
+      const rawMath = latex(m[1]);
       let rawDesc = m[2];
       // Stop description before the next `, $...$ is/denotes` clause
       const nextClause = /,\s*(?:and\s+)?\$[^$\n]+\$\s+(?:denotes?|represents?|is|are|indicates?|controls?|selects?)/i.exec(
         rawDesc,
       );
       if (nextClause && nextClause.index > 3) {
+        re.lastIndex -= rawDesc.length - nextClause.index;
         rawDesc = rawDesc.slice(0, nextClause.index);
       }
-      const meaning = cleanMeaningText(rawDesc);
-      if (meaning.length < 3) continue;
+      const meaning = cleanMeaningText(restore(rawDesc));
+      if (meaning.length < 2) continue;
 
       const pieces = splitTopLevelCommas(rawMath);
       const line = lineAtOffset(cleaned, m.index + m[0].indexOf('$'));
@@ -634,17 +653,18 @@ function extractFromProse(
     }
   }
 
-  // Pattern 2: "The direct channel row $\boldsymbol d_{mk}\in\mathbb C^{1\times N}$" or "the antenna placement $\boldsymbol X=...$ contains..."
+  // "The direct channel row $\boldsymbol d_{mk}\in\mathbb C^{1\times N}$" or "the antenna placement $\boldsymbol X=...$ contains..."
   const nounBeforeMathRe =
-    /\b(?:the|a|an)\s+([a-zA-Z][a-zA-Z0-9\-\s]{3,52}?)\s+\$([^$\n]{1,100})\$(?=\s*(?:is|are|where\b|denotes?|contains?|has|have|satisfies?|obeys?|with|and\b|,|\.))/gi;
+    /\b(?:the|a|an)\s+([a-zA-Z][a-zA-Z0-9\-\s]{3,52}?)\s+\$(\d+)\$(?=\s*(?:is|are|where\b|denotes?|contains?|has|have|satisfies?|obeys?|with|and\b|,|\.))/gi;
   let nm: RegExpExecArray | null;
   while ((nm = nounBeforeMathRe.exec(cleaned)) !== null) {
     const noun = cleanMeaningText(nm[1]);
-    if (noun.split(/\s+/).length > 7) continue;
+    if (noun.split(/\s+/).length > 7 || /\b(?:of|at|for|by|and|from|is|are|uses|gives|receives|solve)$/i.test(noun)) continue;
+    if (/\b(?:of|for|at|by|from)\s+(?:ap|user|user group|element|incident path)$/i.test(noun)) continue;
     if (/^(?:case|fact|following|figure|table|section|equation|problem|result|number of|set of)$/i.test(noun)) {
       continue;
     }
-    const parsed = splitSymbolAndDimension(nm[2]);
+    const parsed = splitSymbolAndDimension(latex(nm[2]));
     if (!parsed) continue;
     const line = lineAtOffset(cleaned, nm.index + nm[0].indexOf('$'));
     results.push({
@@ -660,12 +680,12 @@ function extractFromProse(
 
   // Also capture explicit "where $A$ and $B$ are ..."
   const pairWhereRe =
-    /\bwhere\s+\$([^$\n]{1,60})\$\s+and\s+\$([^$\n]{1,60})\$\s+(?:are|denote|represent)\s+(?:the\s+)?([^.;\n]{4,140})/gi;
+    /\bwhere\s+\$(\d+)\$\s+and\s+\$(\d+)\$\s+(?:are|denote|represent)\s+(?:the\s+)?([^.;\n]{4,140})/gi;
   let pm: RegExpExecArray | null;
   while ((pm = pairWhereRe.exec(cleaned)) !== null) {
-    const p1 = splitSymbolAndDimension(pm[1]);
-    const p2 = splitSymbolAndDimension(pm[2]);
-    const desc = cleanMeaningText(pm[3]);
+    const p1 = splitSymbolAndDimension(latex(pm[1]));
+    const p2 = splitSymbolAndDimension(latex(pm[2]));
+    const desc = cleanMeaningText(restore(pm[3]));
     if (!desc) continue;
     const line = lineAtOffset(cleaned, pm.index);
     if (p1) {
@@ -698,7 +718,7 @@ function extractFromProse(
 function extractMacros(file: string, cleaned: string, lines: string[]): RawCandidate[] {
   const results: RawCandidate[] = [];
   const macroRe =
-    /\\(newcommand|renewcommand|providecommand)\s*\{?(\\[A-Za-z@]+)\}?\s*(?:\[\d+\])?\s*(?:\[[^\]]*\])?\s*\{([^\n}]{1,120})\}/g;
+    /\\(newcommand|renewcommand|providecommand)\s*\{?(\\[A-Za-z@]+)\}?\s*(?:\[\d+\])?\s*(?:\[[^\]]*\])?\s*\{((?:[^{}\n]|\{(?:[^{}\n]|\{[^{}\n]*\})*\}){1,120})\}/g;
   let m: RegExpExecArray | null;
   while ((m = macroRe.exec(cleaned)) !== null) {
     const macroName = m[2];
@@ -743,8 +763,10 @@ function extractAllMathSpans(file: string, cleaned: string, lines: string[]): Ma
 
   // Display environments
   const envRe = new RegExp(MATH_ENV_RE.source, 'g');
+  const environments: {start: number; end: number}[] = [];
   let m: RegExpExecArray | null;
   while ((m = envRe.exec(cleaned)) !== null) {
+    environments.push({start: m.index, end: envRe.lastIndex});
     const startLine = lineAtOffset(cleaned, m.index);
     const bodyLines = m[2].split('\n');
     for (let i = 0; i < bodyLines.length; i++) {
@@ -755,38 +777,12 @@ function extractAllMathSpans(file: string, cleaned: string, lines: string[]): Ma
     }
   }
 
-  // Inline `$...$` and display `$$...$$`
-  let i = 0;
-  while (i < cleaned.length) {
-    if (cleaned[i] === '\\') {
-      i += 2;
-      continue;
-    }
-    if (cleaned[i] === '$') {
-      const isDouble = cleaned[i + 1] === '$';
-      const delimLen = isDouble ? 2 : 1;
-      let j = i + delimLen;
-      while (j < cleaned.length) {
-        if (cleaned[j] === '\\') {
-          j += 2;
-          continue;
-        }
-        if (cleaned[j] === '$' && (!isDouble || cleaned[j + 1] === '$')) {
-          break;
-        }
-        j++;
-      }
-      if (j < cleaned.length) {
-        const inner = cleaned.slice(i + delimLen, j).trim();
-        if (inner) {
-          const ln = lineAtOffset(cleaned, i);
-          spans.push({file, line: ln, content: inner, snippet: lineSnippet(lines, ln)});
-        }
-        i = j + delimLen;
-        continue;
-      }
-    }
-    i++;
+  let envIndex = 0;
+  for (const {start, latex} of mathFragments(cleaned)) {
+    while (envIndex < environments.length && environments[envIndex].end <= start) envIndex++;
+    if (environments[envIndex]?.start <= start) continue;
+    const line = lineAtOffset(cleaned, start);
+    spans.push({file, line, content: latex.trim(), snippet: lineSnippet(lines, line)});
   }
 
   return spans;
@@ -1301,6 +1297,7 @@ type StoredProjectState = {
   scannedAt?: string;
   updatedAt: string;
   symbols: MathSymbolItem[];
+  translations?: TranslationCache;
 };
 
 export class SymbolsService {
@@ -1310,6 +1307,7 @@ export class SymbolsService {
     private files: FileWorkspace,
     private db: LocalResearchDb,
     dataRoot: string,
+    private runner?: KnowledgeModelRunner,
   ) {
     this.fallbackDir = join(dataRoot, 'symbols');
     mkdirSync(this.fallbackDir, {recursive: true});
@@ -1362,6 +1360,7 @@ export class SymbolsService {
         scannedAt: row.scanned_at ?? undefined,
         updatedAt: String(row.updated_at),
         symbols,
+        translations: this.db.getKv<TranslationCache>('symbolTranslations:' + projectId) || {},
       };
     }
 
@@ -1377,6 +1376,7 @@ export class SymbolsService {
   private saveState(state: StoredProjectState) {
     if (this.db.available) {
       this.db.transaction((db) => {
+        if (state.translations) this.db.setKv('symbolTranslations:' + state.projectId, state.translations);
         db.prepare(`
           INSERT OR REPLACE INTO project_symbol_state (
             project_id, project_root, main_tex, scanned_files_json,
@@ -1428,8 +1428,18 @@ export class SymbolsService {
 
   private buildReport(projectId: string, state: StoredProjectState | null): ProjectSymbolsReport {
     const proj = this.files.project(projectId);
-    const symbols = state?.symbols || [];
-    const conflicts = state?.conflicts || [];
+    const cache = state?.translations || {};
+    const symbols = (state?.symbols || []).map(item => translated(item, cache));
+    const batch = translationBatch(symbols);
+    const conflicts = (state?.conflicts || []).map(conflict => ({
+      ...conflict,
+      locations: conflict.locations.map(loc => {
+        if (!loc.meaning) return loc;
+        const key = canonicalSymbolKey(loc.rawSymbol || conflict.baseSymbol);
+        const saved = cache[cacheKey({canonicalKey: key, meaning: loc.meaning})];
+        return {...loc, meaningZh: saved?.meaningZh || localChinese(loc.meaning, key)};
+      }),
+    }));
     const unitIssues = state?.unitIssues || [];
     const injectIntoAgent = Boolean(state?.injectIntoAgent);
     const promptPreview = this.formatSymbolsPromptBlock(symbols);
@@ -1443,6 +1453,11 @@ export class SymbolsService {
       unitIssues,
       injectIntoAgent,
       estimatedInjectTokens: promptPreview ? estimateTokenCount(promptPreview) : 0,
+      translation: {
+        missing: symbols.filter(s => !s.meaningZh).length,
+        batchSize: batch.rows.length,
+        estimatedInputTokens: batch.tokens,
+      },
       summary: {
         totalSymbols: symbols.length,
         confirmedSymbols: symbols.filter((s) => s.confirmed).length,
@@ -1458,6 +1473,39 @@ export class SymbolsService {
   getProjectSymbols(projectId: string): ProjectSymbolsReport {
     this.files.project(projectId);
     return this.buildReport(projectId, this.loadState(projectId));
+  }
+
+  private pendingTranslations = new Set<string>();
+
+  async translateMissing(projectId: string, confirm: boolean, version: string) {
+    if (confirm !== true) throw Error('模型翻译会消耗 Token，请先确认。');
+    if (this.pendingTranslations.has(projectId)) throw Error('此项目正在翻译，请稍后再试。');
+    const report = this.getProjectSymbols(projectId);
+    const batch = translationBatch(report.symbols);
+    if (!batch.rows.length) return report;
+    if (report.updatedAt !== version) throw Error('符号表已更新，请刷新后重新确认翻译范围。');
+    if (!this.runner) throw Error('请先配置模型。');
+    this.pendingTranslations.add(projectId);
+    try {
+      const status = await this.runner.isReady();
+      if (!status.ready) throw Error(status.message || '请先配置模型。');
+      const {systemPrompt, userPrompt} = batch;
+      const output = await this.runner.generate({systemPrompt, userPrompt});
+      const updates = parseTranslations(output, batch);
+      // Re-read after inference so concurrent edits, deletions and injection changes survive.
+      const state = this.loadState(projectId);
+      if (!state) throw Error('项目符号表已移除。');
+      const cache = state.translations ??= {};
+      for (const item of state.symbols) {
+        const key = cacheKey(item);
+        if (updates[key] && !cache[key]) cache[key] = updates[key];
+      }
+      state.updatedAt = new Date().toISOString();
+      this.saveState(state);
+      return this.buildReport(projectId, state);
+    } finally {
+      this.pendingTranslations.delete(projectId);
+    }
   }
 
   scanProject(projectId: string, requestedMainTex?: string): ProjectSymbolsReport {
@@ -1511,6 +1559,7 @@ export class SymbolsService {
       scannedAt: now,
       updatedAt: now,
       symbols: merged,
+      translations: prev?.translations,
     };
     this.saveState(nextState);
     return this.buildReport(projectId, nextState);
@@ -1522,6 +1571,7 @@ export class SymbolsService {
       id?: string;
       symbol: string;
       meaning: string;
+      meaningZh?: string;
       dimension?: string;
       category?: SymbolCategory;
       confirmed?: boolean;
@@ -1529,7 +1579,10 @@ export class SymbolsService {
   ): ProjectSymbolsReport {
     const proj = this.files.project(projectId);
     const symbol = normalizeSymbolLatex(String(params.symbol || ''));
-    const meaning = String(params.meaning || '').trim().slice(0, 240);
+    const meaning = String(params.meaning || '').trim();
+    if (symbol.length > 512 || meaning.length > 4096 || (params.dimension?.length || 0) > 1024 || (params.meaningZh?.length || 0) > 480) {
+      throw Error('输入过长，请精简符号、释义或维度。');
+    }
     if (!symbol) throw Error('请输入有效的数学符号（如 \\mathbf{h}_{kl} 或 P_{\\max}）。');
     if (!meaning) throw Error('请输入该符号的物理/数学含义。');
 
@@ -1547,15 +1600,18 @@ export class SymbolsService {
 
     const key = canonicalSymbolKey(symbol);
     const styleInfo = analyzeSymbolStyle(symbol);
-    const dimension = params.dimension ? String(params.dimension).trim().slice(0, 100) : undefined;
+    const dimension = params.dimension ? String(params.dimension).trim() : undefined;
     const category = params.category || styleInfo.category;
 
     const existingIdx = params.id
       ? prev.symbols.findIndex((s) => s.id === params.id)
       : prev.symbols.findIndex((s) => s.canonicalKey === key);
 
+    const cache = prev.translations ??= {};
+    if (params.id && existingIdx < 0) throw Error('条目已更新，请重新打开符号表。');
     if (existingIdx >= 0) {
       const existing = prev.symbols[existingIdx];
+      if (existing.canonicalKey !== key || existing.meaning !== meaning) delete cache[cacheKey(existing)];
       prev.symbols[existingIdx] = {
         ...existing,
         symbol,
@@ -1583,6 +1639,12 @@ export class SymbolsService {
       });
     }
 
+    if (params.meaningZh !== undefined) {
+      const zh = params.meaningZh.trim();
+      const k = cacheKey({canonicalKey: key, meaning});
+      if (!zh) delete cache[k];
+      else if (cache[k]?.meaningZh !== zh) cache[k] = {meaningZh: zh, zhSource: 'manual'};
+    }
     prev.updatedAt = now;
     this.saveState(prev);
     return this.buildReport(projectId, prev);
@@ -1592,6 +1654,8 @@ export class SymbolsService {
     const proj = this.files.project(projectId);
     const prev = this.loadState(projectId);
     if (!prev) throw Error('当前项目尚未建立符号表。');
+    const removed = prev.symbols.find(s => s.id === itemId);
+    if (removed && prev.translations) delete prev.translations[cacheKey(removed)];
     const before = prev.symbols.length;
     prev.symbols = prev.symbols.filter((s) => s.id !== itemId);
     if (prev.symbols.length === before) throw Error('未找到指定的符号条目。');
@@ -1624,7 +1688,7 @@ export class SymbolsService {
     if (symbols.length === 0) return '';
     // Prioritize confirmed & manual & table symbols; fall back to all symbols if none explicitly confirmed
     const confirmed = symbols.filter((s) => s.confirmed || s.source === 'manual' || s.source === 'table');
-    const selected = (confirmed.length > 0 ? confirmed : symbols).slice(0, 80);
+    const selected = (confirmed.length > 0 ? confirmed : symbols);
     if (selected.length === 0) return '';
 
     const lines = [

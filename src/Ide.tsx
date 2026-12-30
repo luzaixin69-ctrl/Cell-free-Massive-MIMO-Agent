@@ -151,6 +151,8 @@ export default function Ide() {
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('appearance');
   const [profile, setProfile] = useState<any>();
   const [acronymReport, setAcronymReport] = useState<AcronymScanReport>();
+  const symbolProjectRef = useRef(projectId);
+  symbolProjectRef.current = projectId;
   const [symbolsReport, setSymbolsReport] = useState<ProjectSymbolsReport>();
   const [rebuttalRounds, setRebuttalRounds] = useState<RebuttalRound[]>([]);
   const [knowledgeOverview, setKnowledgeOverview] = useState<KnowledgeOverview | null>(null);
@@ -322,7 +324,7 @@ export default function Ide() {
       setTerminalId(terminal.at(-1)?.id || '');
     }, true);
     void ide('/symbols?projectId=' + encodeURIComponent(projectId))
-      .then((d) => setSymbolsReport(d))
+      .then((d) => { if (!disposed) setSymbolsReport(d); })
       .catch(() => {});
     void ide('/rebuttal/rounds?projectId=' + encodeURIComponent(projectId))
       .then((d) => setRebuttalRounds(Array.isArray(d?.rounds) ? d.rounds : []))
@@ -2116,10 +2118,13 @@ export default function Ide() {
                 />
               ) : drawerTab === 'symbols' ? (
                 <SymbolsPanel
+                  key={projectId}
                   projectId={projectId}
                   projectName={project?.name}
-                  report={symbolsReport}
-                  onReportChange={setSymbolsReport}
+                  report={symbolsReport?.projectId === projectId ? symbolsReport : undefined}
+                  onReportChange={(next) => {
+                    if (symbolProjectRef.current === projectId) setSymbolsReport(next);
+                  }}
                   onJumpToLocation={(filePath, line) => void openFile(filePath, line, 'symbols')}
                   onNotify={(msg) => setNotice(msg)}
                 />

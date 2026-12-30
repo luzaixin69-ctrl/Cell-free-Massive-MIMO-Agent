@@ -1,89 +1,22 @@
 import {useEffect, useMemo, useState} from 'react';
-import katex from 'katex';
+import 'katex/dist/katex.min.css';
+import {SymbolContext, SymbolMath} from './SymbolMath';
+import {LocationLink, Meaning, SymbolTable} from './SymbolTable';
+import type {MathSymbolItem, ProjectSymbolsReport, SymbolCategory} from '../server/symbols';
+export type {MathSymbolItem, ProjectSymbolsReport, SymbolCategory, SymbolConflict, SymbolSource, SymbolLocation, UnitIssue} from '../server/symbols';
 import {
   AlertTriangle,
   Check,
   CheckCircle2,
-  Edit3,
+  Languages,
   Loader2,
   Plus,
   RefreshCw,
   Search,
   Sigma,
   Sparkles,
-  Trash2,
   X,
 } from 'lucide-react';
-
-export type SymbolCategory = 'scalar' | 'vector' | 'matrix' | 'set' | 'operator' | 'macro' | 'other';
-export type SymbolSource = 'table' | 'prose' | 'macro' | 'manual';
-
-export type SymbolLocation = {
-  file: string;
-  line: number;
-  snippet: string;
-  meaning?: string;
-  rawSymbol?: string;
-};
-
-export type MathSymbolItem = {
-  id: string;
-  symbol: string;
-  canonicalKey: string;
-  meaning: string;
-  dimension?: string;
-  category: SymbolCategory;
-  source: SymbolSource;
-  confirmed: boolean;
-  occurrences: number;
-  firstFile?: string;
-  firstLine?: number;
-  definitions: SymbolLocation[];
-  references: SymbolLocation[];
-  updatedAt: string;
-};
-
-export type SymbolConflict = {
-  id: string;
-  kind: 'homonym' | 'style_mix';
-  severity: 'warning' | 'error';
-  baseSymbol: string;
-  title: string;
-  detail: string;
-  variants: string[];
-  locations: SymbolLocation[];
-};
-
-export type UnitIssue = {
-  id: string;
-  family: 'power-db' | 'frequency' | 'rate-unit' | 'linear-power';
-  severity: 'warning' | 'info';
-  title: string;
-  detail: string;
-  variants: string[];
-  locations: Array<{file: string; line: number; unit: string; snippet: string}>;
-};
-
-export type ProjectSymbolsReport = {
-  projectId: string;
-  projectRoot: string;
-  mainTex?: string;
-  scannedFiles: string[];
-  symbols: MathSymbolItem[];
-  conflicts: SymbolConflict[];
-  unitIssues: UnitIssue[];
-  injectIntoAgent: boolean;
-  estimatedInjectTokens: number;
-  summary: {
-    totalSymbols: number;
-    confirmedSymbols: number;
-    tableSymbols: number;
-    conflictCount: number;
-    unitIssueCount: number;
-  };
-  scannedAt?: string;
-  updatedAt?: string;
-};
 
 async function ideReq<T = any>(path: string, body?: unknown, method?: string): Promise<T> {
   const r = await fetch('/api/ide' + path, {
@@ -94,44 +27,6 @@ async function ideReq<T = any>(path: string, body?: unknown, method?: string): P
   const data = await r.json();
   if (!r.ok) throw Error(data.error || '请求失败');
   return data;
-}
-
-function KatexSymbol({latex}: {latex: string}) {
-  const html = useMemo(() => {
-    try {
-      return katex.renderToString(latex, {
-        displayMode: false,
-        throwOnError: false,
-        strict: 'ignore',
-        trust: false,
-      });
-    } catch {
-      return '';
-    }
-  }, [latex]);
-
-  if (!html) return <code className="sym-raw-fallback">{latex}</code>;
-  return (
-    <span
-      className="sym-katex-preview"
-      title={latex}
-      dangerouslySetInnerHTML={{__html: html}}
-    />
-  );
-}
-
-function sourceLabel(src: SymbolSource): string {
-  switch (src) {
-    case 'table':
-      return 'Notation 表';
-    case 'manual':
-      return '手动维护';
-    case 'macro':
-      return 'LaTeX 宏';
-    case 'prose':
-    default:
-      return '正文抽取';
-  }
 }
 
 export default function SymbolsPanel({
@@ -151,6 +46,7 @@ export default function SymbolsPanel({
 }) {
   const [subtab, setSubtab] = useState<'list' | 'alerts'>('list');
   const [query, setQuery] = useState('');
+  const [missingOnly, setMissingOnly] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [togglingInject, setTogglingInject] = useState(false);
   const [error, setError] = useState('');
@@ -160,10 +56,15 @@ export default function SymbolsPanel({
     id?: string;
     symbol: string;
     meaning: string;
+    meaningZh: string;
+    initialZh?: string;
     dimension: string;
     category: SymbolCategory;
     confirmed: boolean;
   } | null>(null);
+  const [translatePrompt, setTranslatePrompt] = useState(false);
+  const [translating, setTranslating] = useState(false);
+  const [deleting, setDeleting] = useState<MathSymbolItem>();
   const [savingItem, setSavingItem] = useState(false);
 
   useEffect(() => {
@@ -226,6 +127,7 @@ export default function SymbolsPanel({
           id: editing.id,
           symbol: editing.symbol,
           meaning: editing.meaning,
+          meaningZh: editing.initialZh === editing.meaningZh ? undefined : editing.meaningZh,
           dimension: editing.dimension || undefined,
           category: editing.category,
           confirmed: editing.confirmed,
@@ -234,7 +136,8 @@ export default function SymbolsPanel({
       );
       onReportChange(next);
       setEditing(null);
-      onNotify(`已保存符号「${editing.symbol}」至项目符号表。`);
+      if (!next.translation.missing) setMissingOnly(false);
+      onNotify('已保存符号和释义。');
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -244,7 +147,7 @@ export default function SymbolsPanel({
 
   const handleDeleteItem = async (item: MathSymbolItem) => {
     if (!projectId) return;
-    if (!window.confirm(`确认从符号表中移除「${item.symbol}」吗？`)) return;
+    setDeleting(undefined);
     setError('');
     try {
       const next = await ideReq<ProjectSymbolsReport>(
@@ -258,17 +161,38 @@ export default function SymbolsPanel({
     }
   };
 
+  const translateMissing = async () => {
+    if (!report || translating || !translatePrompt) return;
+    setTranslatePrompt(false);
+    setTranslating(true);
+    setError('');
+    try {
+      const next = await ideReq<ProjectSymbolsReport>('/symbols/translate', {
+        projectId, confirm: true, version: report.updatedAt,
+      });
+      onReportChange(next);
+      setMissingOnly(false);
+      onNotify('译文已缓存，仍有 ' + next.translation.missing + ' 条待翻译。');
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setTranslating(false);
+    }
+  };
+
   const filteredSymbols = useMemo(() => {
-    const list = report?.symbols || [];
+    const items = report?.symbols || [];
+    const list = missingOnly && report?.translation.missing ? items.filter(item => !item.meaningZh) : items;
     const q = query.trim().toLowerCase();
     if (!q) return list;
     return list.filter(
       (s) =>
         s.symbol.toLowerCase().includes(q) ||
+        s.meaningZh?.toLowerCase().includes(q) ||
         s.meaning.toLowerCase().includes(q) ||
         (s.dimension || '').toLowerCase().includes(q),
     );
-  }, [report?.symbols, query]);
+  }, [report, query, missingOnly]);
 
   const totalAlerts = (report?.conflicts.length || 0) + (report?.unitIssues.length || 0);
 
@@ -287,69 +211,36 @@ export default function SymbolsPanel({
   }
 
   return (
-    <div className="research-panel-wrap">
+    <div className="research-panel-wrap sym-panel">
       <div className="rp-header">
-        <div className="rp-title-block">
-          <div className="rp-title-row">
-            <Sigma size={16} />
-            <h3>全局数学符号表</h3>
-            <span className="rp-free-tag">0 Token 本地扫描</span>
-          </div>
-          <p className="rp-subtitle">
-            自动抽取 {projectName || '当前项目'} 的 Notation 表格、正文定义与 LaTeX 宏，核查一符多义与 dB/Hz/bps 量纲一致，支持按需注入 AI 对话。
-          </p>
+        <div className="rp-title-row" title={projectName}>
+          <Sigma size={17} />
+          <h3>全局数学符号表</h3>
+          <span className="rp-free-tag">本地扫描与词库 · 0 Token</span>
         </div>
-
         <div className="rp-header-actions">
-          <button
-            type="button"
-            className="rp-mini-btn"
-            onClick={() =>
-              setEditing({
-                symbol: '',
-                meaning: '',
-                dimension: '',
-                category: 'scalar',
-                confirmed: true,
-              })
-            }
-          >
-            <Plus size={13} />
-            <span>新增符号</span>
+          <button type="button" className="rp-mini-btn" onClick={() => setEditing({
+            symbol: '', meaning: '', meaningZh: '', dimension: '', category: 'scalar', confirmed: true,
+          })}>
+            <Plus size={13} /> 新增符号
           </button>
-          <button
-            type="button"
-            className="primary"
-            disabled={scanning}
-            onClick={() => void handleScan()}
-          >
+          <button type="button" className="primary" disabled={scanning || translating} onClick={() => void handleScan()}>
             {scanning ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />}
-            <span>{scanning ? '正在扫描…' : '一键扫描'}</span>
+            {scanning ? '正在扫描…' : '一键扫描'}
           </button>
         </div>
       </div>
 
-      {/* Inject into Agent Context Toggle Strip */}
       <div className={`sym-inject-bar ${report?.injectIntoAgent ? 'is-on' : ''}`}>
-        <div className="sym-inject-info">
+        <div className="sym-inject-info" title="开启后，发送消息时会附带项目符号的原文和维度约定。">
           <Sparkles size={14} />
-          <div>
-            <strong>注入对话上下文（约 {report?.estimatedInjectTokens ?? 0} tokens）</strong>
-            <small>
-              {report?.injectIntoAgent
-                ? '已开启：发送消息时将把已确认的符号与维度约定自动注入系统提示词，确保 AI 推导严格遵循本文符号。'
-                : '默认关闭：开启后 AI 撰写公式、算法与段落将自动遵守本表符号规范。'}
-            </small>
-          </div>
+          <strong>注入对话上下文</strong>
+          <span>约 {report?.estimatedInjectTokens ?? 0} tokens</span>
         </div>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={Boolean(report?.injectIntoAgent)}
+        <button type="button" role="switch" aria-checked={Boolean(report?.injectIntoAgent)}
           className={`sym-switch-btn ${report?.injectIntoAgent ? 'is-on' : ''}`}
-          disabled={togglingInject || !report || report.symbols.length === 0}
-          onClick={() => void handleToggleInject()}
-        >
+          disabled={togglingInject || !report || (!report.injectIntoAgent && !report.symbols.length)}
+          onClick={() => void handleToggleInject()}>
           <span className="sym-switch-knob" />
           <span>{report?.injectIntoAgent ? '已注入' : '未注入'}</span>
         </button>
@@ -367,29 +258,24 @@ export default function SymbolsPanel({
 
       {report && (report.symbols.length > 0 || report.scannedAt) ? (
         <>
-          <div className="rp-kpi-strip">
-            <div className="rp-kpi">
-              <small>抽取符号</small>
-              <strong>{report.summary.totalSymbols}</strong>
-            </div>
-            <div className="rp-kpi">
-              <small>已确认 / 表内</small>
-              <strong className="accent">{report.summary.confirmedSymbols}</strong>
-            </div>
-            <div className="rp-kpi">
-              <small>冲突预警</small>
-              <strong className={report.summary.conflictCount > 0 ? 'warn-text' : ''}>
-                {report.summary.conflictCount}
-              </strong>
-            </div>
-            <div className="rp-kpi">
-              <small>量纲核查</small>
-              <strong className={report.summary.unitIssueCount > 0 ? 'warn-text' : ''}>
-                {report.summary.unitIssueCount}
-              </strong>
-            </div>
+          <div className="sym-summary">
+            <span>已确认 <b>{report.summary.confirmedSymbols}</b> / {report.summary.totalSymbols}</span>
+            <span>冲突 <b>{report.summary.conflictCount}</b></span>
+            <span>量纲 <b>{report.summary.unitIssueCount}</b></span>
+            {report.translation.missing ? (
+              <span className="sym-translate-tools">
+                <button className="rp-mini-btn" title="只看待翻译释义" aria-pressed={missingOnly}
+                  onClick={() => {setMissingOnly(!missingOnly); setSubtab('list');}}>
+                  待译 {report.translation.missing}
+                </button>
+                <button className="rp-mini-btn" disabled={translating || scanning} onClick={() => setTranslatePrompt(true)}
+                  title="只翻译缺项，确认后将消耗 Token">
+                  {translating ? <Loader2 className="spin" size={14} /> : <Languages size={14} />}
+                  {translating ? '翻译中…' : '模型翻译'}
+                </button>
+              </span>
+            ) : <span><Check size={14} /> 无待译项</span>}
           </div>
-
           <div className="rp-filter-bar">
             <div className="rp-subtabs">
               <button
@@ -397,14 +283,14 @@ export default function SymbolsPanel({
                 className={subtab === 'list' ? 'active' : ''}
                 onClick={() => setSubtab('list')}
               >
-                符号表清单 <em className="tab-count">{report.symbols.length}</em>
+                符号 <em className="tab-count">{filteredSymbols.length}</em>
               </button>
               <button
                 type="button"
                 className={subtab === 'alerts' ? 'active' : ''}
                 onClick={() => setSubtab('alerts')}
               >
-                冲突与量纲告警 <em className="tab-count">{totalAlerts}</em>
+                告警 <em className="tab-count">{totalAlerts}</em>
               </button>
             </div>
 
@@ -414,7 +300,7 @@ export default function SymbolsPanel({
                 <input
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  placeholder="按符号、含义或维度检索…"
+                  placeholder="搜索符号、中英释义或维度"
                   aria-label="搜索数学符号"
                 />
                 {query && (
@@ -442,76 +328,15 @@ export default function SymbolsPanel({
                   </div>
                 </div>
               ) : (
-                filteredSymbols.map((item) => (
-                  <article className="sym-row-card" key={item.id}>
-                    <div className="sym-formula-col">
-                      <KatexSymbol latex={item.symbol} />
-                      <code className="sym-latex-code" title="LaTeX 源码">
-                        {item.symbol}
-                      </code>
-                    </div>
-                    <div className="sym-main-col">
-                      <div className="sym-meaning-line">
-                        <span className="sym-meaning-text">{item.meaning}</span>
-                        {item.dimension && (
-                          <span className="sym-dim-pill">
-                            <KatexSymbol latex={item.dimension} />
-                          </span>
-                        )}
-                      </div>
-                      <div className="sym-meta-row">
-                        <span className={`sym-src-tag src-${item.source}`}>
-                          {sourceLabel(item.source)}
-                        </span>
-                        {item.confirmed && (
-                          <span className="sym-confirmed-tag">
-                            <Check size={10} /> 已确认
-                          </span>
-                        )}
-                        <span className="sym-occ-tag">出现 {item.occurrences} 次</span>
-                        {item.firstFile && item.firstLine && (
-                          <button
-                            type="button"
-                            className="rp-loc-btn"
-                            onClick={() => onJumpToLocation(item.firstFile!, item.firstLine!)}
-                            title={`跳转到首次定义：${item.firstFile} 第 ${item.firstLine} 行`}
-                          >
-                            {item.firstFile}:L{item.firstLine}
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                    <div className="sym-actions-col">
-                      <button
-                        type="button"
-                        className="rp-mini-btn"
-                        aria-label={`编辑符号 ${item.symbol}`}
-                        title="编辑含义与维度"
-                        onClick={() =>
-                          setEditing({
-                            id: item.id,
-                            symbol: item.symbol,
-                            meaning: item.meaning,
-                            dimension: item.dimension || '',
-                            category: item.category,
-                            confirmed: item.confirmed,
-                          })
-                        }
-                      >
-                        <Edit3 size={12} />
-                      </button>
-                      <button
-                        type="button"
-                        className="rp-mini-btn danger"
-                        aria-label={`删除符号 ${item.symbol}`}
-                        title="删除条目"
-                        onClick={() => void handleDeleteItem(item)}
-                      >
-                        <Trash2 size={12} />
-                      </button>
-                    </div>
-                  </article>
-                ))
+                <SymbolTable items={filteredSymbols}
+                  maxCount={report.symbols.reduce((max, item) => Math.max(max, item.occurrences), 0)}
+                  jump={onJumpToLocation} notify={onNotify} remove={setDeleting}
+                  edit={(item) => setEditing({
+                    id: item.id, symbol: item.symbol, meaning: item.meaning,
+                    meaningZh: item.zhSource === 'original' ? '' : item.meaningZh || '',
+                    initialZh: item.zhSource === 'original' ? '' : item.meaningZh || '',
+                    dimension: item.dimension || '', category: item.category, confirmed: item.confirmed,
+                  })} />
               )}
             </div>
           ) : (
@@ -539,24 +364,25 @@ export default function SymbolsPanel({
                           >
                             {c.kind === 'homonym' ? '一符多义预警' : '样式混用候选'}
                           </span>
-                          <strong className="rp-acr-tag">{c.title}</strong>
+                          <strong className="rp-acr-tag"><SymbolMath text={c.title} /></strong>
                         </div>
                       </div>
-                      <p className="rp-issue-detail">{c.detail}</p>
+                      <p className="rp-issue-detail">
+                        {c.kind === 'style_mix' ? <>
+                          基符号 <SymbolMath kind="symbol" text={c.baseSymbol} />
+                          {c.id.startsWith('style-bold-')
+                            ? ' 使用了不同的粗体命令，请核对并统一。'
+                            : ' 同时用于标量和向量或矩阵，请核对是否存在含义混淆。'}
+                        </> : <SymbolMath text={c.detail} />}
+                      </p>
                       <div className="sym-loc-list">
                         {c.locations.map((loc, idx) => (
                           <div className="sym-loc-item" key={`${loc.file}-${loc.line}-${idx}`}>
-                            <button
-                              type="button"
-                              className="rp-loc-btn"
-                              onClick={() => onJumpToLocation(loc.file, loc.line)}
-                            >
-                              {loc.file}:L{loc.line}
-                            </button>
-                            <span className="sym-loc-snippet" title={loc.snippet}>
-                              {loc.meaning ? `「${loc.meaning}」 ` : ''}
-                              {loc.snippet}
-                            </span>
+                            <LocationLink loc={loc} jump={onJumpToLocation} />
+                            <div className="sym-loc-snippet">
+                              {loc.meaning && <Meaning meaning={loc.meaning} meaningZh={loc.meaningZh} />}
+                              <details><summary>查看上下文</summary><SymbolContext text={loc.snippet} /></details>
+                            </div>
                           </div>
                         ))}
                       </div>
@@ -576,31 +402,23 @@ export default function SymbolsPanel({
                           >
                             量纲与单位
                           </span>
-                          <strong className="rp-acr-tag">{u.title}</strong>
+                          <strong className="rp-acr-tag"><SymbolMath text={u.title} /></strong>
                         </div>
                         <div className="sym-variant-pills">
                           {u.variants.map((v) => (
                             <span className="rp-cat-badge" key={v}>
-                              {v}
+                              <SymbolMath text={v} />
                             </span>
                           ))}
                         </div>
                       </div>
-                      <p className="rp-issue-detail">{u.detail}</p>
+                      <p className="rp-issue-detail"><SymbolMath text={u.detail} /></p>
                       <div className="sym-loc-list">
                         {u.locations.map((loc, idx) => (
                           <div className="sym-loc-item" key={`${loc.file}-${loc.line}-${idx}`}>
-                            <button
-                              type="button"
-                              className="rp-loc-btn"
-                              onClick={() => onJumpToLocation(loc.file, loc.line)}
-                            >
-                              {loc.file}:L{loc.line}
-                            </button>
-                            <span className="rp-cat-badge">{loc.unit}</span>
-                            <span className="sym-loc-snippet" title={loc.snippet}>
-                              {loc.snippet}
-                            </span>
+                            <LocationLink loc={loc} jump={onJumpToLocation} />
+                            <span className="rp-cat-badge"><SymbolMath text={loc.unit} /></span>
+                            <details className="sym-loc-snippet"><summary>查看上下文</summary><SymbolContext text={loc.snippet} /></details>
                           </div>
                         ))}
                       </div>
@@ -623,6 +441,30 @@ export default function SymbolsPanel({
         </div>
       )}
 
+      {translatePrompt && report && (
+        <div className="modal-backdrop">
+          <section className="ide-modal rp-confirm-modal" role="dialog" aria-modal="true" aria-labelledby="sym-translate-title">
+            <div className="modal-title"><h2 id="sym-translate-title">使用模型补译中文释义？</h2></div>
+            <p>将向当前配置的模型发送 {report.translation.batchSize} 条待翻译的原文释义。公式用占位符替代，译文缓存到本项目。</p>
+            <p className="modal-help">本次输入约 {report.translation.estimatedInputTokens} Token，输出另计，可能产生费用。也可取消后手动编辑译文。</p>
+            <div className="modal-actions">
+              <button autoFocus onClick={() => setTranslatePrompt(false)}>取消</button>
+              <button className="primary" onClick={() => void translateMissing()}>确认翻译 {report.translation.batchSize} 条</button>
+            </div>
+          </section>
+        </div>
+      )}
+      {deleting && (
+        <div className="modal-backdrop">
+          <section className="ide-modal rp-confirm-modal" role="dialog" aria-modal="true" aria-label="删除符号">
+            <p>确认从项目符号表中删除 <SymbolMath kind="symbol" text={deleting.symbol} /> 及其译文？论文原文将保留。</p>
+            <div className="modal-actions">
+              <button autoFocus onClick={() => setDeleting(undefined)}>取消</button>
+              <button className="danger" onClick={() => void handleDeleteItem(deleting)}>确认删除</button>
+            </div>
+          </section>
+        </div>
+      )}
       {/* Add / Edit Symbol Modal */}
       {editing && (
         <div
@@ -656,7 +498,7 @@ export default function SymbolsPanel({
                 <input
                   value={editing.symbol}
                   onChange={(e) => setEditing({...editing, symbol: e.target.value})}
-                  placeholder="例如：\\mathbf{h}_{mk} 或 P_m^{\\max}"
+                  placeholder="例如：\mathbf{h}_{mk} 或 P_m^{\max}"
                 />
               </label>
 
@@ -664,7 +506,7 @@ export default function SymbolsPanel({
                 <span>实时 KaTeX 预览</span>
                 <div className="sym-modal-preview">
                   {editing.symbol.trim() ? (
-                    <KatexSymbol latex={editing.symbol} />
+                    <SymbolMath kind="symbol" text={editing.symbol} />
                   ) : (
                     <small>输入符号后预览</small>
                   )}
@@ -672,12 +514,20 @@ export default function SymbolsPanel({
               </label>
 
               <label className="full-span">
-                <span>物理 / 数学含义（中英文均可）</span>
+                <span>原文释义（中英文均可）</span>
                 <input
                   value={editing.meaning}
-                  onChange={(e) => setEditing({...editing, meaning: e.target.value})}
+                  onChange={(e) => setEditing({...editing, meaning: e.target.value,
+                    meaningZh: editing.meaningZh === editing.initialZh ? '' : editing.meaningZh})}
                   placeholder="例如：AP m 到用户 k 的等效下行信道向量"
                 />
+              </label>
+
+              <label className="full-span">
+                <span>中文译文（选填，留空使用本地词库）</span>
+                <input value={editing.meaningZh} maxLength={480}
+                  onChange={(e) => setEditing({...editing, meaningZh: e.target.value})}
+                  placeholder="可手动补译或修订，原文将保留" />
               </label>
 
               <label>
@@ -685,7 +535,7 @@ export default function SymbolsPanel({
                 <input
                   value={editing.dimension}
                   onChange={(e) => setEditing({...editing, dimension: e.target.value})}
-                  placeholder="例如：\\in \\mathbb{C}^{N \\times 1}"
+                  placeholder="例如：\in \mathbb{C}^{N \times 1}"
                 />
               </label>
 
@@ -717,6 +567,12 @@ export default function SymbolsPanel({
               </label>
             </div>
 
+            <div className="sym-edit-preview">
+              {editing.meaningZh && <strong><SymbolMath text={editing.meaningZh} /></strong>}
+              <div><SymbolMath text={editing.meaning} /></div>
+              {editing.dimension && <SymbolMath kind="dimension" text={editing.dimension} />}
+            </div>
+            {error && <p role="alert">{error}</p>}
             <div className="modal-actions">
               <button type="button" onClick={() => setEditing(null)} disabled={savingItem}>
                 取消

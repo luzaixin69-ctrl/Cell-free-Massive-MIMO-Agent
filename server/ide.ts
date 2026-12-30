@@ -49,7 +49,7 @@ export function createIde(
     db,
   );
   const skills = new SkillStore(researchDataRoot, modelRunner, db);
-  const symbols = new SymbolsService(files, db, researchDataRoot);
+  const symbols = new SymbolsService(files, db, researchDataRoot, modelRunner);
   const rebuttal = new RebuttalService(
     files,
     db,
@@ -752,6 +752,16 @@ export function createIde(
     }
   });
 
+  router.post('/symbols/translate', async (req, res) => {
+    try {
+      res.json(await symbols.translateMissing(
+        String(req.body?.projectId || ''), req.body?.confirm === true, String(req.body?.version || ''),
+      ));
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
   router.put('/symbols/item', (req, res) => {
     try {
       res.json(
@@ -759,6 +769,7 @@ export function createIde(
           id: typeof req.body?.id === 'string' ? req.body.id : undefined,
           symbol: String(req.body?.symbol || ''),
           meaning: String(req.body?.meaning || ''),
+          meaningZh: typeof req.body?.meaningZh === 'string' ? req.body.meaningZh : undefined,
           dimension: typeof req.body?.dimension === 'string' ? req.body.dimension : undefined,
           category: typeof req.body?.category === 'string' ? (req.body.category as any) : undefined,
           confirmed: typeof req.body?.confirmed === 'boolean' ? req.body.confirmed : undefined,

@@ -4,7 +4,12 @@ import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {join, resolve} from 'node:path';
 import {FileWorkspace} from './files.ts';
 import {LocalResearchDb} from './local-db.ts';
-import {SymbolsService} from './symbols.ts';
+import {createElement} from 'react';
+import {renderToStaticMarkup} from 'react-dom/server';
+import {SymbolContext, SymbolMath} from '../src/SymbolMath.tsx';
+import {mathFragments, maskMath} from '../src/symbol-math.ts';
+import {SymbolsService, normalizeSymbolLatex, scanTexFilesForSymbols} from './symbols.ts';
+import {localChinese, parseTranslations, translationBatch} from './symbol-translation.ts';
 import {EventHub} from './events.ts';
 import {CodexCodingAgent, type AgentTransport} from './agent.ts';
 
@@ -211,6 +216,124 @@ test('persists custom symbol edits across DB reopen and injects symbol table int
       db2.close();
     }
   } finally {
+    tmp.cleanup();
+  }
+});
+
+test('mixed math renders bare scripts and delimiters safely without interpreting normal prose', () => {
+  const mixed = String.raw`接收 P_k 和 \boldsymbol{Q}_m，energy covariance at AP $m$，\(x^2\)，\[A_n\]，$$z_i^2$$，P_{k}^{\mathrm{max}}`;
+  assert.deepEqual(mathFragments(mixed).map(p => p.display), [false, false, false, false, true, true, false]);
+  const {masked, restore} = maskMath(mixed);
+  assert.equal(restore(masked), mixed);
+  assert.deepEqual(mathFragments(String.raw`main_file.tex user_id P_k.tex 20 dBm A_BC \$42 $10 and $20`), []);
+  assert.deepEqual(mathFragments('$x$$y$').map(p => p.latex), ['x', 'y']);
+  const html = renderToStaticMarkup(createElement(SymbolMath, {text: mixed}));
+  assert.equal(html.match(/class="katex"/g)?.length, 7);
+  assert.ok(html.includes('<msub>') && html.includes('<msup>'));
+  assert.doesNotMatch(html, /sym-fallback|katex-error|\$/);
+  const dim = renderToStaticMarkup(createElement(SymbolMath, {text: '\\in \\mathbb C^{N\\times N}', kind: 'dimension'}));
+  assert.match(dim, /∈/);
+  assert.match(dim, /×/);
+  const context = renderToStaticMarkup(createElement(SymbolContext, {text: 'P_k & power at $m$ & \\geq 0 \\\\'}));
+  assert.equal(context.match(/class="katex"/g)?.length, 3);
+  assert.doesNotMatch(context, /&amp;|sym-fallback/);
+  const unsafe = renderToStaticMarkup(createElement(SymbolMath, {
+    text: String.raw`<img src=x> $\href{https://example.invalid}{link}$ $\broken{a$`,
+  }));
+  assert.doesNotMatch(unsafe, /<img|<a |katex-error/);
+  assert.match(unsafe, /&lt;img/);
+  assert.match(unsafe, /sym-fallback/);
+});
+
+test('scanner preserves math spelling in definitions, dimensions, conflicts and consecutive prose clauses', () => {
+  const raw = String.raw`\begin{tabular}{lll}
+Symbol & Description & Dimension \\
+P_k & Total received RF power & \(\ge 0\) \\
+\[\boldsymbol{Q}_m\] & energy covariance at AP $m$ & \in \mathbb C^{N\times N} \\
+$A,B$ & Energy at $x_{i,j}$ and noise at $\mathrm{AP}_{m}$ & \mathbb R \\
+\end{tabular}
+where \(P_k\) denotes the pilot sequence length for user group $k$, and $x_i$ represents the noise variance.
+where y_k denotes the energy gain at $x=0.25~\mathrm{W}$.
+$$P_k^2$$ and \[P_k\]`;
+  const report = scanTexFilesForSymbols([{raw, cleaned: raw, lines: raw.split('\n'), rel: 'test.tex'}]);
+  const bySymbol = new Map(report.symbols.map(s => [s.symbol, s]));
+  assert.equal(bySymbol.get('P_k')?.firstLine, 3);
+  assert.equal(bySymbol.get('P_k')?.dimension, '\\(\\ge 0\\)');
+  assert.equal(bySymbol.get('\\boldsymbol{Q}_m')?.meaning, 'energy covariance at AP $m$');
+  assert.equal(bySymbol.get('A')?.meaning, 'Energy at $x_{i,j}$');
+  assert.equal(bySymbol.get('B')?.meaning, 'noise at $\\mathrm{AP}_{m}$');
+  assert.equal(bySymbol.get('x_i')?.meaning, 'noise variance');
+  assert.equal(bySymbol.get('y_k')?.meaning, 'energy gain at $x=0.25~\\mathrm{W}$');
+  assert.ok(!bySymbol.has('k'));
+  assert.equal(normalizeSymbolLatex('\\[P_k\\]'), 'P_k');
+  assert.ok(report.conflicts.some(c => c.title.includes('$P_k$')));
+  assert.ok((bySymbol.get('P_k')?.occurrences || 0) >= 3);
+});
+
+test('local glossary translates the notation table and leaves unknown descriptions for review', () => {
+  assert.equal(localChinese('energy covariance at AP $m$'), '接入点 $m$ 的能量信号协方差矩阵');
+  assert.equal(localChinese('required RF input'), '所需射频输入功率');
+  assert.equal(localChinese('Total received RF power'), '接收射频总功率');
+  assert.equal(localChinese('users'), '用户数');
+  assert.equal(localChinese('surface elements'), '表面单元数');
+  assert.equal(localChinese('Fraction of received power allocated to decoding'), '分配给信息解码的接收功率比例');
+  assert.equal(localChinese('中文 $m$'), '中文 $m$');
+  assert.equal(localChinese('$-70$ dBm'), '$-70$ dBm');
+  assert.equal(localChinese('unrelated users and a custom quantity'), undefined);
+});
+
+test('explicit batch translation masks formulas, survives reopen and rescan, never overwrites manual edits', async () => {
+  const tmp = tempDir('sym-zh-');
+  const root = join(tmp.dir, 'project');
+  mkdirSync(root);
+  writeFileSync(join(root, 'main.tex'), 'where $Z_k$ denotes the custom ratio of $m$ to P_k.\nwhere $U$ denotes the noise power.');
+  const files = new FileWorkspace(join(tmp.dir, 'ide'));
+  const project = files.add(root);
+  let db = new LocalResearchDb(tmp.dir);
+  let calls = 0;
+  const runner = {
+    isReady: async () => ({ready: true, label: 'fixture', message: ''}),
+    generate: async ({userPrompt}: {userPrompt: string}) => {
+      calls++;
+      assert.deepEqual(JSON.parse(userPrompt), [{id: 0, text: 'custom ratio of ⟦0⟧ to ⟦1⟧'}]);
+      return JSON.stringify([{id: 0, zh: '⟦0⟧ 与 ⟦1⟧ 的自定义比值'}]);
+    },
+  };
+  try {
+    let service = new SymbolsService(files, db, tmp.dir, runner);
+    const scan = service.scanProject(project.id);
+    assert.equal(scan.translation.missing, 1);
+    assert.ok(scan.translation.estimatedInputTokens > 0);
+    assert.equal(calls, 0);
+    await assert.rejects(service.translateMissing(project.id, false, scan.updatedAt!), /Token/);
+    await assert.rejects(service.translateMissing(project.id, true, 'outdated'), /更新/);
+    assert.equal(calls, 0);
+    const batch = translationBatch(scan.symbols);
+    for (const zh of ['缺少占位符', '错误 ⟦0⟧ ⟦0⟧', '<b>错误</b> ⟦0⟧ ⟦1⟧', 'english ⟦0⟧ ⟦1⟧']) {
+      assert.throws(() => parseTranslations(JSON.stringify([{id: 0, zh}]), batch));
+    }
+    const report = await service.translateMissing(project.id, true, scan.updatedAt!);
+    assert.equal(report.translation.missing, 0);
+    assert.equal(calls, 1);
+    db.close();
+    db = new LocalResearchDb(tmp.dir);
+    service = new SymbolsService(files, db, tmp.dir, runner);
+    const item = service.scanProject(project.id).symbols.find(s => s.symbol === 'Z_k')!;
+    assert.equal(item.meaning, 'custom ratio of $m$ to P_k');
+    assert.equal(item.meaningZh, '$m$ 与 P_k 的自定义比值');
+    assert.equal(item.zhSource, 'model');
+    service.upsertSymbolItem(project.id, {...item, meaningZh: '人工译文 $m$ 和 P_k'});
+    const edited = service.scanProject(project.id);
+    assert.equal(edited.symbols.find(s => s.symbol === 'Z_k')?.zhSource, 'manual');
+    await service.translateMissing(project.id, true, edited.updatedAt!);
+    assert.equal(calls, 1);
+    service.setInjectIntoAgent(project.id, true);
+    const block = service.buildAgentSymbolsPromptBlock(project.id).promptBlock;
+    assert.ok(block.includes(item.meaning) && !block.includes('人工译文'));
+    const changed = service.upsertSymbolItem(project.id, {symbol: 'Z_k', meaning: 'unknown revised definition'});
+    assert.equal(changed.symbols.find(s => s.symbol === 'Z_k')?.meaningZh, undefined);
+  } finally {
+    db.close();
     tmp.cleanup();
   }
 });
