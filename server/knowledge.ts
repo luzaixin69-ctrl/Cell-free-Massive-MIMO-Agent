@@ -36,11 +36,42 @@ export type KnowledgeLayer =
   | 'builtin-card'
   | 'raw-text'
   | 'compiled-card'
-  | 'compiled-synthesis';
+  | 'compiled-synthesis'
+  | 'saved-note';
 
 export type SynthesisMode = 'comparative-synthesis' | 'method-benchmark' | 'survey-brief';
 
-export type CompileSourceKind = 'document' | 'book-chapter' | 'builtin-card' | 'synthesis';
+export type CompileSourceKind =
+  | 'document'
+  | 'book-chapter'
+  | 'builtin-card'
+  | 'synthesis'
+  | 'saved-note';
+
+export type SavedKnowledgeNote = {
+  id: string;
+  topicId: string;
+  title: string;
+  content: string;
+  tags: string[];
+  sessionId?: string;
+  sourceLabel: string;
+  charCount: number;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type SavedNoteSource = {
+  id: string;
+  kind: 'saved-note';
+  title: string;
+  topicId: string;
+  topicName: string;
+  sourceLabel: string;
+  tags: string[];
+  charCount: number;
+  createdAt: string;
+};
 
 export type CompileSourceRef = {
   kind: CompileSourceKind;
@@ -124,11 +155,13 @@ export type CompileSourcesPayload = {
   }>;
   documents: DocumentSource[];
   syntheses: SynthesisSource[];
+  savedNotes: SavedNoteSource[];
   counts: {
     bookChapters: number;
     builtinCards: number;
     documents: number;
     syntheses: number;
+    savedNotes: number;
     total: number;
   };
 };
@@ -656,6 +689,9 @@ function formatCitationLabel(chunk: IndexedChunk): string {
   if (chunk.layer === 'compiled-synthesis') {
     return `${chunk.sourceTitle} · 多文献汇总样本 [${chunk.cardCategory || '综合对比'}]`;
   }
+  if (chunk.layer === 'saved-note') {
+    return `${chunk.sourceTitle} · 对话沉淀卡${chunk.section ? ` (${chunk.section})` : ''}`;
+  }
   if (chunk.layer === 'compiled-card') {
     return `${chunk.sourceTitle} · AI 知识卡 [${chunk.cardCategory || '摘要'}]`;
   }
@@ -748,6 +784,7 @@ export class KnowledgeStore {
   private builtinDir: string;
   private docsDir: string;
   private synthesesDir: string;
+  private notesDir: string;
   private statePath: string;
   private db: LocalResearchDb;
   private ownsDb: boolean;
@@ -755,6 +792,7 @@ export class KnowledgeStore {
   private bookIndex: BuiltinBookIndex | null = null;
   private documents = new Map<string, ImportedDocument>();
   private syntheses = new Map<string, SynthesisSample>();
+  private notes = new Map<string, SavedKnowledgeNote>();
   private jobs = new Map<string, {job: CompileJob; abort: AbortController}>();
   private persistedJobs: CompileJob[] = [];
   private bootstrapInFlight: Promise<BuiltinBookIndex> | null = null;
@@ -769,12 +807,14 @@ export class KnowledgeStore {
     this.builtinDir = sharedBuiltinDir || join(this.baseDir, 'builtin');
     this.docsDir = join(this.baseDir, 'documents');
     this.synthesesDir = join(this.baseDir, 'syntheses');
+    this.notesDir = join(this.baseDir, 'notes');
     this.statePath = join(this.baseDir, 'state.json');
 
     mkdirSync(this.baseDir, {recursive: true});
     if (!sharedBuiltinDir) mkdirSync(this.builtinDir, {recursive: true});
     mkdirSync(this.docsDir, {recursive: true});
     mkdirSync(this.synthesesDir, {recursive: true});
+    mkdirSync(this.notesDir, {recursive: true});
 
     if (sharedDb) {
       this.db = sharedDb;
@@ -789,6 +829,7 @@ export class KnowledgeStore {
     this.loadBookIndexFromDisk();
     this.loadDocumentsFromDisk();
     this.loadSynthesesFromDisk();
+    this.loadNotesFromDisk();
     this.loadCompileJobsFromDb();
   }
 
@@ -1289,6 +1330,182 @@ export class KnowledgeStore {
     return {ok: true};
   }
 
+  private loadNotesFromDisk() {
+    this.notes.clear();
+    if (this.db.available && this.db.raw) {
+      try {
+        const rows = this.db.raw
+          .prepare('SELECT * FROM knowledge_notes ORDER BY created_at DESC')
+          .all();
+        if (rows.length > 0) {
+          for (const r of rows) {
+            let tags: string[] = [];
+            try {
+              const parsed = JSON.parse(String(r.tags_json || '[]'));
+              if (Array.isArray(parsed)) tags = parsed.map(String);
+            } catch {
+              tags = [];
+            }
+            const content = String(r.content || '');
+            const note: SavedKnowledgeNote = {
+              id: String(r.id),
+              topicId: String(r.topic_id),
+              title: String(r.title),
+              content,
+              tags,
+              sessionId: r.session_id ? String(r.session_id) : undefined,
+              sourceLabel: String(r.source_label || '对话沉淀'),
+              charCount: content.length,
+              createdAt: String(r.created_at),
+              updatedAt: String(r.updated_at),
+            };
+            this.notes.set(note.id, note);
+          }
+          return;
+        }
+      } catch {
+        // table might not exist in legacy fallback
+      }
+    }
+
+    if (!existsSync(this.notesDir)) return;
+    for (const file of readdirSync(this.notesDir)) {
+      if (!file.endsWith('.json')) continue;
+      try {
+        const note = JSON.parse(
+          readFileSync(join(this.notesDir, file), 'utf8'),
+        ) as SavedKnowledgeNote;
+        if (note && note.id) {
+          this.notes.set(note.id, note);
+          if (this.db.available) this.persistNoteToDb(note);
+        }
+      } catch {
+        // skip corrupted file
+      }
+    }
+  }
+
+  private buildNoteChunks(note: SavedKnowledgeNote): IndexedChunk[] {
+    const parts = splitTextIntoChunks(note.content, 960, 120);
+    const list = parts.length > 0 ? parts : [note.content];
+    const tagLine = note.tags.length > 0 ? `\n标签：${note.tags.join('、')}` : '';
+    return list.map((part, idx) => ({
+      id: `${note.id}::note::${idx + 1}`,
+      sourceId: note.id,
+      sourceTitle: note.title,
+      topicId: note.topicId,
+      layer: 'saved-note' as const,
+      section: note.sourceLabel,
+      cardCategory: '对话沉淀',
+      text: `${part}${idx === 0 ? tagLine : ''}`,
+    }));
+  }
+
+  private persistNoteToDb(note: SavedKnowledgeNote) {
+    if (!this.db.available) return;
+    const chunks = this.buildNoteChunks(note);
+    this.db.transaction((db) => {
+      db.prepare(`
+        INSERT OR REPLACE INTO knowledge_notes (
+          id, topic_id, title, content, tags_json, session_id, source_label, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        note.id,
+        note.topicId,
+        note.title,
+        note.content,
+        JSON.stringify(note.tags),
+        note.sessionId ?? null,
+        note.sourceLabel,
+        note.createdAt,
+        note.updatedAt,
+      );
+      this.deleteSourceChunksInTx(db, note.id);
+      this.insertChunksInTx(db, chunks);
+    });
+  }
+
+  saveNote(params: {
+    title: string;
+    content: string;
+    topicId?: string;
+    newTopicName?: string;
+    tags?: string[] | string;
+    sessionId?: string;
+    sourceLabel?: string;
+  }): SavedKnowledgeNote {
+    const title = String(params.title || '').trim().slice(0, 140);
+    const content = String(params.content || '').trim();
+    if (!title) throw Error('请输入知识卡标题。');
+    if (!content) throw Error('知识卡正文不能为空。');
+    if (content.length > 80000) throw Error('单条对话沉淀卡正文不可超过 80,000 字符。');
+
+    let topicId = String(params.topicId || '').trim();
+    if (params.newTopicName && String(params.newTopicName).trim()) {
+      const created = this.createTopic({
+        name: String(params.newTopicName).trim(),
+        description: '从对话沉淀的知识卡专题',
+      });
+      topicId = created.id;
+    }
+    const validTopics = new Set(this.listTopics().map((t) => t.id));
+    if (!topicId || !validTopics.has(topicId)) {
+      topicId = this.getMountedTopicIds()[0] || 'cell-free-book';
+    }
+
+    const rawTags = Array.isArray(params.tags)
+      ? params.tags
+      : typeof params.tags === 'string'
+        ? params.tags.split(/[,，、;；]/)
+        : [];
+    const tags = [...new Set(rawTags.map((t) => String(t || '').trim().slice(0, 24)).filter(Boolean))].slice(
+      0,
+      8,
+    );
+
+    const now = new Date().toISOString();
+    const note: SavedKnowledgeNote = {
+      id: 'note-' + randomUUID().slice(0, 10),
+      topicId,
+      title,
+      content,
+      tags,
+      sessionId: params.sessionId ? String(params.sessionId).trim().slice(0, 80) : undefined,
+      sourceLabel: String(params.sourceLabel || '对话沉淀').trim().slice(0, 100) || '对话沉淀',
+      charCount: content.length,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    this.notes.set(note.id, note);
+    if (this.db.available) {
+      this.persistNoteToDb(note);
+    } else {
+      writeFileSync(join(this.notesDir, `${note.id}.json`), JSON.stringify(note, null, 2), 'utf8');
+    }
+
+    if (!this.state.mountedTopicIds.includes(topicId)) {
+      this.state.mountedTopicIds.push(topicId);
+      this.saveState();
+    }
+
+    return note;
+  }
+
+  deleteNote(noteId: string): {ok: true} {
+    if (!this.notes.has(noteId)) throw Error('对话沉淀卡不存在。');
+    this.notes.delete(noteId);
+    if (this.db.available) {
+      this.db.transaction((db) => {
+        this.deleteSourceChunksInTx(db, noteId);
+        db.prepare('DELETE FROM knowledge_notes WHERE id = ?').run(noteId);
+      });
+    }
+    const p = join(this.notesDir, `${noteId}.json`);
+    if (existsSync(p)) unlinkSync(p);
+    return {ok: true};
+  }
+
   private loadCompileJobsFromDb() {
     if (!this.db.available || !this.db.raw) return;
     const rows = this.db.raw
@@ -1344,6 +1561,7 @@ export class KnowledgeStore {
       indexedChunkCount: number;
       compiledCardCount: number;
       synthesisCount: number;
+      savedNoteCount: number;
       builtinCardCount: number;
       bookReady?: boolean;
     }
@@ -1361,6 +1579,7 @@ export class KnowledgeStore {
     return all.map((topic) => {
       const topicDocs = [...this.documents.values()].filter((d) => d.topicId === topic.id);
       const topicSyntheses = [...this.syntheses.values()].filter((s) => s.topicId === topic.id);
+      const topicNotes = [...this.notes.values()].filter((n) => n.topicId === topic.id);
       const builtinCards = BUILTIN_SUBTOPIC_CARDS.filter((c) => c.topicId === topic.id);
       let chunkCount = builtinCards.length;
       let compiledCardCount = 0;
@@ -1371,6 +1590,9 @@ export class KnowledgeStore {
       for (const s of topicSyntheses) {
         chunkCount += s.cards.length;
         compiledCardCount += s.cards.length;
+      }
+      for (const n of topicNotes) {
+        chunkCount += Math.max(1, splitTextIntoChunks(n.content, 960, 120).length);
       }
       let docCount = topicDocs.length;
       let bookReady: boolean | undefined;
@@ -1388,6 +1610,7 @@ export class KnowledgeStore {
         indexedChunkCount: chunkCount,
         compiledCardCount,
         synthesisCount: topicSyntheses.length,
+        savedNoteCount: topicNotes.length,
         builtinCardCount: builtinCards.length,
         bookReady,
       };
@@ -1446,6 +1669,11 @@ export class KnowledgeStore {
     for (const [synthId, sample] of this.syntheses.entries()) {
       if (sample.topicId === topicId) {
         this.deleteSynthesis(synthId);
+      }
+    }
+    for (const [noteId, note] of this.notes.entries()) {
+      if (note.topicId === topicId) {
+        this.deleteNote(noteId);
       }
     }
     this.saveState();
@@ -1640,6 +1868,20 @@ export class KnowledgeStore {
         };
       });
 
+    const savedNotes: SavedNoteSource[] = [...this.notes.values()]
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map((n) => ({
+        id: n.id,
+        kind: 'saved-note' as const,
+        title: n.title,
+        topicId: n.topicId,
+        topicName: topicNameMap.get(n.topicId) || n.topicId,
+        sourceLabel: n.sourceLabel,
+        tags: n.tags,
+        charCount: n.charCount,
+        createdAt: n.createdAt,
+      }));
+
     return {
       bookIndexed: Boolean(this.bookIndex && this.bookIndex.chunks.length > 0),
       bookTitle: CELL_FREE_BOOK_META.title,
@@ -1648,13 +1890,19 @@ export class KnowledgeStore {
       builtinCardGroups,
       documents,
       syntheses,
+      savedNotes,
       counts: {
         bookChapters: bookChapters.length,
         builtinCards: builtinCards.length,
         documents: documents.length,
         syntheses: syntheses.length,
+        savedNotes: savedNotes.length,
         total:
-          bookChapters.length + builtinCards.length + documents.length + syntheses.length,
+          bookChapters.length +
+          builtinCards.length +
+          documents.length +
+          syntheses.length +
+          savedNotes.length,
       },
     };
   }
@@ -1705,6 +1953,7 @@ export class KnowledgeStore {
     const jobMap = new Map<string, CompileJob>();
     for (const pj of this.persistedJobs) jobMap.set(pj.id, pj);
     for (const entry of this.jobs.values()) jobMap.set(entry.job.id, {...entry.job});
+    const notes = [...this.notes.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     return {
       storageEngine: this.db.engine,
       ftsEnabled: this.db.ftsEnabled,
@@ -1714,6 +1963,7 @@ export class KnowledgeStore {
       builtinCards: BUILTIN_SUBTOPIC_CARDS,
       documents: docs,
       syntheses,
+      notes,
       compileSources: this.getCompileSources(),
       activeJobs: [...jobMap.values()].sort((a, b) => b.startedAt.localeCompare(a.startedAt)),
     };
@@ -1903,6 +2153,11 @@ export class KnowledgeStore {
       out.push(...this.buildSynthesisChunks(sample));
     }
 
+    for (const note of this.notes.values()) {
+      if (!allowed.has(note.topicId)) continue;
+      out.push(...this.buildNoteChunks(note));
+    }
+
     return out;
   }
 
@@ -2060,6 +2315,18 @@ export class KnowledgeStore {
           : `多源汇总（${synthesis.sourceDocTitles.length} 项）`,
         fullText: bodyText,
         attribution: `多文献汇总知识样本（模型：${synthesis.model} · 综合来源：${sourceAttribution}）`,
+      };
+    }
+
+    const note = this.notes.get(sourceId);
+    if (note) {
+      return {
+        sourceId: note.id,
+        sourceTitle: note.title,
+        layer: 'saved-note',
+        section: note.sourceLabel,
+        fullText: note.content,
+        attribution: `对话沉淀卡（来源：${note.sourceLabel}${note.tags.length > 0 ? ' · 标签：' + note.tags.join('、') : ''}）`,
       };
     }
 
@@ -2400,6 +2667,7 @@ export class KnowledgeStore {
       'book-chapter',
       'builtin-card',
       'synthesis',
+      'saved-note',
     ]);
     const refs: CompileSourceRef[] = [];
     const seen = new Set<string>();
@@ -2504,6 +2772,27 @@ export class KnowledgeStore {
         topicName,
         charCount: rawChars,
         buildExcerpt: (budget) => buildSynthesisExcerpt(sample, budget),
+      };
+    }
+
+    if (ref.kind === 'saved-note') {
+      const note = this.notes.get(ref.id);
+      if (!note) {
+        throw Error(`未找到指定的对话沉淀卡：${ref.id}`);
+      }
+      const topicName = topicNameMap.get(note.topicId) || note.topicId;
+      const fullText = `[对话沉淀卡 · ${topicName} · ${note.sourceLabel}] ${note.title}\n${note.content}`;
+      return {
+        kind: 'saved-note',
+        id: note.id,
+        kindLabel: compileSourceKindLabel('saved-note'),
+        title: note.title,
+        meta: `${topicName} · ${note.sourceLabel}`,
+        topicId: note.topicId,
+        topicName,
+        charCount: note.charCount,
+        buildExcerpt: (budget) =>
+          fullText.length <= budget ? fullText : fullText.slice(0, budget) + '\n…（后文已截断）',
       };
     }
 
@@ -2945,6 +3234,8 @@ export function compileSourceKindLabel(kind: CompileSourceKind): string {
       return '专题卡';
     case 'synthesis':
       return '汇总样本';
+    case 'saved-note':
+      return '对话沉淀卡';
     case 'document':
     default:
       return '导入论文';

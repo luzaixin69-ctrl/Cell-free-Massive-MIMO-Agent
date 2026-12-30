@@ -48,12 +48,14 @@ export interface AgentTransport {
 }
 
 export type AgentResearchContextProvider = {
-  buildTurnContext: (userText: string) => {
+  buildTurnContext: (userText: string, projectId?: string) => {
     knowledgeBlock: string;
     skillsBlock: string;
+    symbolsBlock?: string;
     mountedTopics: Array<{id: string; name: string}>;
     knowledgeHitCount: number;
     enabledSkills: Array<{id: string; name: string}>;
+    injectedSymbolCount?: number;
   };
 };
 
@@ -429,9 +431,12 @@ export class CodexCodingAgent implements CodingAgentAdapter {
           .reverse()
           .find((e) => e.type === 'user-message' && typeof e.text === 'string')?.text ||
         '';
-      const ctx = this.researchContext.buildTurnContext(String(effectiveQuery));
+      const ctx = this.researchContext.buildTurnContext(String(effectiveQuery), s.projectId);
       if (ctx.skillsBlock) {
         systemContent += `\n\n${ctx.skillsBlock}`;
+      }
+      if (ctx.symbolsBlock) {
+        systemContent += `\n\n${ctx.symbolsBlock}`;
       }
       if (ctx.knowledgeBlock) {
         systemContent += `\n\n${ctx.knowledgeBlock}`;
@@ -1059,11 +1064,12 @@ export class CodexCodingAgent implements CodingAgentAdapter {
         return;
       }
 
-      const turnCtx = this.researchContext?.buildTurnContext(text);
+      const turnCtx = this.researchContext?.buildTurnContext(text, s.projectId);
       const baseInstructions =
         '你是本地项目 coding agent。工作目录是用户选定的项目。可按用户任务读取文件、执行命令和修改文件；遵守官方沙箱和审批。默认不要读取隐藏文件、凭据、认证文件、私钥，不访问项目外数据，除非用户明确请求并完成相应审批。不要把科研知识库示例当成事实来源。Cell-free Massive MIMO 是用户研究画像的默认领域。';
       const turnInputParts: string[] = [];
       if (turnCtx?.skillsBlock) turnInputParts.push(turnCtx.skillsBlock);
+      if (turnCtx?.symbolsBlock) turnInputParts.push(turnCtx.symbolsBlock);
       if (turnCtx?.knowledgeBlock) turnInputParts.push(turnCtx.knowledgeBlock);
       const effectiveTurnText =
         turnInputParts.length > 0

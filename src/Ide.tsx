@@ -4,6 +4,8 @@ import {
   ArrowLeft,
   ArrowUp,
   BookMarked,
+  BookmarkCheck,
+  BookmarkPlus,
   BookOpen,
   Check,
   CheckCircle2,
@@ -24,6 +26,7 @@ import {
   Lock,
   Maximize2,
   MessageSquare,
+  MessageSquareQuote,
   Minimize2,
   PanelLeft,
   PanelRight,
@@ -33,6 +36,7 @@ import {
   Search,
   Settings,
   ShieldAlert,
+  Sigma,
   Sparkles,
   Square,
   TerminalSquare,
@@ -62,11 +66,14 @@ import MarkdownMessage, {copyTextToClipboard} from './MarkdownMessage';
 import AcronymsPanel, {type AcronymScanReport} from './AcronymsPanel';
 import KnowledgePanel, {type KnowledgeOverview} from './KnowledgePanel';
 import SkillsPanel, {type ResearchSkill} from './SkillsPanel';
+import SymbolsPanel, {type ProjectSymbolsReport} from './SymbolsPanel';
+import RebuttalPanel, {type RebuttalRound} from './RebuttalPanel';
 import SettingsModal, {type ModelStatus, type SettingsTab} from './SettingsModal';
 import {applyUiPreferences, loadUiPreferences, type UiPreferences} from './theme';
 import './ide.css';
 
-type DrawerTab = 'editor' | 'acronyms' | 'knowledge' | 'skills';
+type DrawerTab = 'editor' | 'acronyms' | 'symbols' | 'rebuttal' | 'knowledge' | 'skills';
+type JumpReturnTab = 'acronyms' | 'symbols' | 'rebuttal';
 
 type Project = {id: string; name: string; root: string};
 type Entry = FileTreeEntry;
@@ -104,7 +111,7 @@ export default function Ide() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('editor');
   const [drawerExpanded, setDrawerExpanded] = useState(false);
-  const [returnTab, setReturnTab] = useState<'acronyms' | null>(null);
+  const [returnTab, setReturnTab] = useState<JumpReturnTab | null>(null);
   const [terminalOpen, setTerminalOpen] = useState(false);
 
   const [projects, setProjects] = useState<Project[]>([]);
@@ -144,8 +151,23 @@ export default function Ide() {
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('appearance');
   const [profile, setProfile] = useState<any>();
   const [acronymReport, setAcronymReport] = useState<AcronymScanReport>();
+  const [symbolsReport, setSymbolsReport] = useState<ProjectSymbolsReport>();
+  const [rebuttalRounds, setRebuttalRounds] = useState<RebuttalRound[]>([]);
   const [knowledgeOverview, setKnowledgeOverview] = useState<KnowledgeOverview | null>(null);
   const [skills, setSkills] = useState<ResearchSkill[]>([]);
+
+  // One-click save AI reply as Knowledge Card modal state
+  const [saveNoteDraft, setSaveNoteDraft] = useState<{
+    turnId: string;
+    title: string;
+    content: string;
+    topicId: string;
+    newTopicName: string;
+    tags: string;
+    sourceLabel: string;
+  } | null>(null);
+  const [savingNote, setSavingNote] = useState(false);
+  const [savedTurnIds, setSavedTurnIds] = useState<Set<string>>(new Set());
 
   const [bottomHeight, setBottomHeight] = useState(250);
   const [drawerWidth, setDrawerWidth] = useState(() =>
@@ -280,6 +302,8 @@ export default function Ide() {
     setJobs([]);
     setTerminalId('');
     setAcronymReport(undefined);
+    setSymbolsReport(undefined);
+    setRebuttalRounds([]);
     setReturnTab(null);
     if (!projectId) {
       setDrawerOpen(false);
@@ -297,6 +321,12 @@ export default function Ide() {
       setJobs(terminal);
       setTerminalId(terminal.at(-1)?.id || '');
     }, true);
+    void ide('/symbols?projectId=' + encodeURIComponent(projectId))
+      .then((d) => setSymbolsReport(d))
+      .catch(() => {});
+    void ide('/rebuttal/rounds?projectId=' + encodeURIComponent(projectId))
+      .then((d) => setRebuttalRounds(Array.isArray(d?.rounds) ? d.rounds : []))
+      .catch(() => {});
     const source = new EventSource('/api/ide/events?projectId=' + projectId);
     let hadDisconnect = false;
     let disposed = false;
@@ -649,9 +679,74 @@ export default function Ide() {
 
   const mountedTopicCount = knowledgeOverview?.mountedTopicIds.length ?? 0;
   const enabledSkillCount = skills.filter((s) => s.enabled).length;
+  const symbolAlertCount =
+    (symbolsReport?.summary.conflictCount ?? 0) + (symbolsReport?.summary.unitIssueCount ?? 0);
+  const activeRebuttalStats = rebuttalRounds[0]?.stats;
 
-  const openFileRef = useRef<(path: string, line?: number, fromTab?: 'acronyms') => Promise<void>>(async () => {});
-  const openFile = (path: string, line?: number, fromTab?: 'acronyms') =>
+  const openSaveNoteModal = useCallback(
+    (turnId: string, fullReplyText: string) => {
+      const firstMeaningfulLine =
+        fullReplyText
+          .split(/\r?\n/)
+          .map((l) => l.replace(/^#+\s*/, '').replace(/[*`>_]/g, '').trim())
+          .find((l) => l.length >= 4) || '科研对话知识沉淀';
+      const defaultTitle =
+        firstMeaningfulLine.length > 56
+          ? firstMeaningfulLine.slice(0, 54).trim() + '…'
+          : firstMeaningfulLine;
+      const defaultTopicId =
+        knowledgeOverview?.mountedTopicIds[0] ||
+        knowledgeOverview?.topics[0]?.id ||
+        'cell-free-book';
+      const sessTitle = session?.title && session.title !== '新会话' ? session.title : '科研对话';
+      setSaveNoteDraft({
+        turnId,
+        title: defaultTitle,
+        content: fullReplyText,
+        topicId: defaultTopicId,
+        newTopicName: '',
+        tags: '',
+        sourceLabel: `对话沉淀 · ${sessTitle}`,
+      });
+    },
+    [knowledgeOverview, session?.title],
+  );
+
+  const confirmSaveNote = async () => {
+    if (!saveNoteDraft || savingNote) return;
+    setSavingNote(true);
+    setNotice('');
+    try {
+      const res = await ide('/knowledge/notes', {
+        title: saveNoteDraft.title.trim(),
+        content: saveNoteDraft.content.trim(),
+        topicId: saveNoteDraft.newTopicName.trim() ? undefined : saveNoteDraft.topicId,
+        newTopicName: saveNoteDraft.newTopicName.trim() || undefined,
+        tags: saveNoteDraft.tags,
+        sessionId: session?.id,
+        sourceLabel: saveNoteDraft.sourceLabel,
+      });
+      if (res?.overview) setKnowledgeOverview(res.overview);
+      const tid = saveNoteDraft.turnId;
+      setSavedTurnIds((prev) => new Set(prev).add(tid));
+      window.setTimeout(() => {
+        setSavedTurnIds((prev) => {
+          const next = new Set(prev);
+          next.delete(tid);
+          return next;
+        });
+      }, 2600);
+      setSaveNoteDraft(null);
+      setNotice(`已 0 Token 存为知识卡「${res?.note?.title || saveNoteDraft.title}」并写入 FTS5 索引。`);
+    } catch (e) {
+      setNotice((e as Error).message);
+    } finally {
+      setSavingNote(false);
+    }
+  };
+
+  const openFileRef = useRef<(path: string, line?: number, fromTab?: JumpReturnTab) => Promise<void>>(async () => {});
+  const openFile = (path: string, line?: number, fromTab?: JumpReturnTab) =>
     work(async () => {
       const normalized = path.replaceAll('\\', '/').replace(/^\.\//, '');
       if (tabsRef.current.some((t) => t.path === normalized)) {
@@ -1353,6 +1448,8 @@ export default function Ide() {
                       events={session.events}
                       sessionStatus={session.status}
                       onOpenFile={handleConversationOpenFile}
+                      onSaveAsNote={openSaveNoteModal}
+                      savedTurnIds={savedTurnIds}
                     />
                   </div>
                 ) : (
@@ -1660,6 +1757,61 @@ export default function Ide() {
                         type="button"
                         className={
                           'composer-tool-btn ' +
+                          (drawerOpen && drawerTab === 'symbols' ? 'is-active' : '')
+                        }
+                        onClick={() => toggleComposerDrawer('symbols')}
+                        title="0 Token 抽取项目全局数学符号表、一符多义与 dB/Hz 量纲核查，支持按需注入对话"
+                      >
+                        <Sigma size={13.5} />
+                        <span>符号表</span>
+                        {symbolsReport &&
+                          (symbolsReport.injectIntoAgent ||
+                            symbolAlertCount > 0 ||
+                            symbolsReport.summary.totalSymbols > 0) && (
+                            <em
+                              className={
+                                'composer-badge' + (symbolsReport.injectIntoAgent ? ' active' : '')
+                              }
+                            >
+                              {symbolsReport.injectIntoAgent
+                                ? symbolsReport.summary.confirmedSymbols ||
+                                  symbolsReport.summary.totalSymbols
+                                : symbolAlertCount > 0
+                                  ? symbolAlertCount
+                                  : symbolsReport.summary.totalSymbols}
+                            </em>
+                          )}
+                      </button>
+
+                      <button
+                        type="button"
+                        className={
+                          'composer-tool-btn ' +
+                          (drawerOpen && drawerTab === 'rebuttal' ? 'is-active' : '')
+                        }
+                        onClick={() => toggleComposerDrawer('rebuttal')}
+                        title="IEEE 审稿回复（Rebuttal）智能拆条、原稿定位、AI 起草与导出 Response_to_Reviewers.tex"
+                      >
+                        <MessageSquareQuote size={13.5} />
+                        <span>审稿回复</span>
+                        {activeRebuttalStats && activeRebuttalStats.total > 0 && (
+                          <em
+                            className={
+                              'composer-badge' +
+                              (activeRebuttalStats.done === activeRebuttalStats.total
+                                ? ' active'
+                                : '')
+                            }
+                          >
+                            {activeRebuttalStats.done}/{activeRebuttalStats.total}
+                          </em>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        className={
+                          'composer-tool-btn ' +
                           (drawerOpen && drawerTab === 'knowledge' ? 'is-active' : '')
                         }
                         onClick={() => toggleComposerDrawer('knowledge')}
@@ -1745,6 +1897,26 @@ export default function Ide() {
                     {acronymReport && <em className="tab-count">{acronymReport.summary.total}</em>}
                   </button>
                   <button
+                    className={drawerTab === 'symbols' ? 'active' : ''}
+                    onClick={() => setDrawerTab('symbols')}
+                  >
+                    符号表
+                    {symbolsReport && symbolsReport.summary.totalSymbols > 0 && (
+                      <em className="tab-count">{symbolsReport.summary.totalSymbols}</em>
+                    )}
+                  </button>
+                  <button
+                    className={drawerTab === 'rebuttal' ? 'active' : ''}
+                    onClick={() => setDrawerTab('rebuttal')}
+                  >
+                    审稿回复
+                    {activeRebuttalStats && activeRebuttalStats.total > 0 && (
+                      <em className="tab-count">
+                        {activeRebuttalStats.done}/{activeRebuttalStats.total}
+                      </em>
+                    )}
+                  </button>
+                  <button
                     className={drawerTab === 'knowledge' ? 'active' : ''}
                     onClick={() => setDrawerTab('knowledge')}
                   >
@@ -1789,7 +1961,11 @@ export default function Ide() {
                         }}
                       >
                         <ArrowLeft size={13} />
-                        返回缩写检查
+                        {returnTab === 'symbols'
+                          ? '返回符号表'
+                          : returnTab === 'rebuttal'
+                            ? '返回审稿回复'
+                            : '返回缩写检查'}
                       </button>
                     )}
                     {tabs.map((t) => (
@@ -1936,6 +2112,24 @@ export default function Ide() {
                   report={acronymReport}
                   onReportChange={setAcronymReport}
                   onJumpToLocation={(filePath, line) => void openFile(filePath, line, 'acronyms')}
+                  onNotify={(msg) => setNotice(msg)}
+                />
+              ) : drawerTab === 'symbols' ? (
+                <SymbolsPanel
+                  projectId={projectId}
+                  projectName={project?.name}
+                  report={symbolsReport}
+                  onReportChange={setSymbolsReport}
+                  onJumpToLocation={(filePath, line) => void openFile(filePath, line, 'symbols')}
+                  onNotify={(msg) => setNotice(msg)}
+                />
+              ) : drawerTab === 'rebuttal' ? (
+                <RebuttalPanel
+                  projectId={projectId}
+                  rounds={rebuttalRounds}
+                  onRoundsChange={setRebuttalRounds}
+                  onJumpToLocation={(filePath, line) => void openFile(filePath, line, 'rebuttal')}
+                  onOpenModelSettings={() => openSettings('model')}
                   onNotify={(msg) => setNotice(msg)}
                 />
               ) : drawerTab === 'knowledge' ? (
@@ -2179,6 +2373,119 @@ export default function Ide() {
         </div>
       )}
 
+      {saveNoteDraft && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!savingNote) setSaveNoteDraft(null);
+          }}
+        >
+          <section
+            className="ide-modal save-note-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="save-note-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-title">
+              <div>
+                <h2 id="save-note-title">存为知识卡（对话沉淀）</h2>
+                <p>0 Token 写入本地 SQLite FTS5，立即可检索、注入新对话或参与多源汇总编译。</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSaveNoteDraft(null)}
+                disabled={savingNote}
+                aria-label="关闭存为知识卡弹窗"
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="rp-import-grid" style={{marginTop: 14}}>
+              <label className="full-span">
+                <span>知识卡标题</span>
+                <input
+                  value={saveNoteDraft.title}
+                  onChange={(e) => setSaveNoteDraft({...saveNoteDraft, title: e.target.value})}
+                  placeholder="输入简洁的科研要点标题"
+                />
+              </label>
+
+              <label>
+                <span>保存到已有专题</span>
+                <select
+                  value={saveNoteDraft.topicId}
+                  disabled={Boolean(saveNoteDraft.newTopicName.trim())}
+                  onChange={(e) => setSaveNoteDraft({...saveNoteDraft, topicId: e.target.value})}
+                >
+                  {(knowledgeOverview?.topics || []).map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label>
+                <span>或新建专题（可选）</span>
+                <input
+                  value={saveNoteDraft.newTopicName}
+                  onChange={(e) =>
+                    setSaveNoteDraft({...saveNoteDraft, newTopicName: e.target.value})
+                  }
+                  placeholder="留空则写入左侧所选专题"
+                />
+              </label>
+
+              <label className="full-span">
+                <span>标签（可选，逗号分隔）</span>
+                <input
+                  value={saveNoteDraft.tags}
+                  onChange={(e) => setSaveNoteDraft({...saveNoteDraft, tags: e.target.value})}
+                  placeholder="例如：STAR-RIS, 耦合相移, 推导备忘"
+                />
+              </label>
+
+              <label className="full-span">
+                <span>知识卡正文（支持微调编辑）</span>
+                <textarea
+                  rows={7}
+                  value={saveNoteDraft.content}
+                  onChange={(e) => setSaveNoteDraft({...saveNoteDraft, content: e.target.value})}
+                />
+              </label>
+            </div>
+
+            <div className="save-note-meta">
+              <span className="rp-layer-pill layer-note">对话沉淀卡</span>
+              <small>来源标注：{saveNoteDraft.sourceLabel} · 0 Token 秒存</small>
+            </div>
+
+            <div className="modal-actions">
+              <button
+                type="button"
+                onClick={() => setSaveNoteDraft(null)}
+                disabled={savingNote}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={
+                  savingNote || !saveNoteDraft.title.trim() || !saveNoteDraft.content.trim()
+                }
+                onClick={() => void confirmSaveNote()}
+              >
+                {savingNote ? <Loader2 size={14} className="spin" /> : <BookmarkPlus size={14} />}
+                <span>确认存入知识库（0 Token）</span>
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+
       {settingsOpen && (
         <SettingsModal
           initialTab={settingsTab}
@@ -2410,9 +2717,13 @@ function ToolStepRow({
 const AssistantTurnRow = React.memo(function AssistantTurnRow({
   turn,
   onOpenFile,
+  onSaveAsNote,
+  isSaved = false,
 }: {
   turn: AssistantTurn;
   onOpenFile?: (path: string, line?: number) => void;
+  onSaveAsNote?: (turnId: string, fullReplyText: string) => void;
+  isSaved?: boolean;
 }) {
   const [traceOpen, setTraceOpen] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -2534,6 +2845,18 @@ const AssistantTurnRow = React.memo(function AssistantTurnRow({
               {copied && <span>已复制</span>}
             </button>
           )}
+          {fullReplyText && onSaveAsNote && (
+            <button
+              type="button"
+              className={'turn-footer-btn' + (isSaved ? ' saved' : '')}
+              onClick={() => onSaveAsNote(turn.id, fullReplyText)}
+              aria-label="存为知识卡"
+              title={isSaved ? '已存入知识库（0 Token）' : '一键存为知识卡（0 Token 写入 SQLite FTS5）'}
+            >
+              {isSaved ? <BookmarkCheck size={13} /> : <BookmarkPlus size={13} />}
+              <span>{isSaved ? '已存' : '存为知识卡'}</span>
+            </button>
+          )}
           {clockText && <time className="turn-footer-time">{clockText}</time>}
         </div>
       )}
@@ -2545,10 +2868,14 @@ const Conversation = React.memo(function Conversation({
   events,
   sessionStatus,
   onOpenFile,
+  onSaveAsNote,
+  savedTurnIds,
 }: {
   events: Event[];
   sessionStatus?: string;
   onOpenFile?: (path: string, line?: number) => void;
+  onSaveAsNote?: (turnId: string, fullReplyText: string) => void;
+  savedTurnIds?: Set<string>;
 }) {
   const turns = useMemo(
     () => buildConversationTurns(events, sessionStatus),
@@ -2567,7 +2894,15 @@ const Conversation = React.memo(function Conversation({
             </div>
           );
         }
-        return <AssistantTurnRow key={turn.id} turn={turn} onOpenFile={onOpenFile} />;
+        return (
+          <AssistantTurnRow
+            key={turn.id}
+            turn={turn}
+            onOpenFile={onOpenFile}
+            onSaveAsNote={onSaveAsNote}
+            isSaved={Boolean(savedTurnIds?.has(turn.id))}
+          />
+        );
       })}
     </>
   );

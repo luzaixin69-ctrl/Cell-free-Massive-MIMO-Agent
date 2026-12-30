@@ -172,6 +172,88 @@ export class LocalResearchDb {
 
       CREATE INDEX IF NOT EXISTS idx_knowledge_syntheses_topic
         ON knowledge_syntheses(topic_id);
+
+      CREATE TABLE IF NOT EXISTS knowledge_notes (
+        id TEXT PRIMARY KEY,
+        topic_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        content TEXT NOT NULL,
+        tags_json TEXT NOT NULL,
+        session_id TEXT,
+        source_label TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_knowledge_notes_topic
+        ON knowledge_notes(topic_id);
+
+      CREATE TABLE IF NOT EXISTS project_symbol_state (
+        project_id TEXT PRIMARY KEY,
+        project_root TEXT NOT NULL,
+        main_tex TEXT,
+        scanned_files_json TEXT NOT NULL,
+        inject_into_agent INTEGER NOT NULL DEFAULT 0,
+        conflicts_json TEXT NOT NULL,
+        unit_issues_json TEXT NOT NULL,
+        scanned_at TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS project_symbol_items (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        canonical_key TEXT NOT NULL,
+        meaning TEXT NOT NULL,
+        dimension TEXT,
+        category TEXT NOT NULL,
+        source TEXT NOT NULL,
+        confirmed INTEGER NOT NULL DEFAULT 0,
+        occurrences INTEGER NOT NULL DEFAULT 0,
+        first_file TEXT,
+        first_line INTEGER,
+        definitions_json TEXT NOT NULL,
+        references_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_project_symbol_items_proj
+        ON project_symbol_items(project_id);
+
+      CREATE TABLE IF NOT EXISTS rebuttal_rounds (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        journal_name TEXT,
+        manuscript_id TEXT,
+        raw_input TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_rebuttal_rounds_proj
+        ON rebuttal_rounds(project_id);
+
+      CREATE TABLE IF NOT EXISTS rebuttal_items (
+        id TEXT PRIMARY KEY,
+        round_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        reviewer_label TEXT NOT NULL,
+        comment_index TEXT NOT NULL,
+        sort_order INTEGER NOT NULL,
+        original_comment TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'todo',
+        manuscript_location TEXT,
+        revision_summary TEXT,
+        response_draft TEXT,
+        linked_locations_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_rebuttal_items_round
+        ON rebuttal_items(round_id);
     `);
 
     // Smooth idempotent column upgrades for existing SQLite databases (never drops user data)

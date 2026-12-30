@@ -17,6 +17,8 @@ import {LocalResearchDb} from './local-db.ts';
 import {AcronymService} from './acronyms.ts';
 import {KnowledgeStore, createKnowledgeModelRunner} from './knowledge.ts';
 import {SkillStore, type SkillLang} from './skills.ts';
+import {SymbolsService} from './symbols.ts';
+import {RebuttalService} from './rebuttal.ts';
 
 export type CreateIdeOptions = {
   researchDataDir?: string;
@@ -47,17 +49,30 @@ export function createIde(
     db,
   );
   const skills = new SkillStore(researchDataRoot, modelRunner, db);
+  const symbols = new SymbolsService(files, db, researchDataRoot);
+  const rebuttal = new RebuttalService(
+    files,
+    db,
+    researchDataRoot,
+    modelRunner,
+    knowledge,
+    skills,
+    symbols,
+  );
 
   const researchContext: AgentResearchContextProvider = {
-    buildTurnContext: (userText: string) => {
+    buildTurnContext: (userText: string, projectId?: string) => {
       const kCtx = knowledge.buildAgentKnowledgeContext(userText);
       const sCtx = skills.buildAgentSkillsPromptBlock();
+      const symCtx = symbols.buildAgentSymbolsPromptBlock(projectId);
       return {
         knowledgeBlock: kCtx.promptBlock,
         skillsBlock: sCtx.promptBlock,
+        symbolsBlock: symCtx.promptBlock,
         mountedTopics: kCtx.mountedTopics,
         knowledgeHitCount: kCtx.hits.length,
         enabledSkills: sCtx.enabledSkills.map((s) => ({id: s.id, name: s.name})),
+        injectedSymbolCount: symCtx.symbolCount,
       };
     },
   };
@@ -551,6 +566,33 @@ export function createIde(
     }
   });
 
+  // --- Saved Notes (AI Reply -> One-Click Knowledge Card, 0 Token) ---
+  router.post('/knowledge/notes', (req, res) => {
+    try {
+      const note = knowledge.saveNote({
+        title: String(req.body?.title || ''),
+        content: String(req.body?.content || ''),
+        topicId: typeof req.body?.topicId === 'string' ? req.body.topicId : undefined,
+        newTopicName: typeof req.body?.newTopicName === 'string' ? req.body.newTopicName : undefined,
+        tags: req.body?.tags,
+        sessionId: typeof req.body?.sessionId === 'string' ? req.body.sessionId : undefined,
+        sourceLabel: typeof req.body?.sourceLabel === 'string' ? req.body.sourceLabel : undefined,
+      });
+      res.json({note, overview: knowledge.getOverview()});
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.delete('/knowledge/notes/:id', (req, res) => {
+    try {
+      knowledge.deleteNote(String(req.params.id || ''));
+      res.json({ok: true, overview: knowledge.getOverview()});
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
   router.get('/knowledge/documents/:id/compile-estimate', async (req, res) => {
     try {
       const estimate = await knowledge.estimateCompilation(String(req.params.id || ''));
@@ -688,6 +730,238 @@ export function createIde(
     }
   });
 
+  // --- 4. Project Global Math Symbol Table & Conflict/Unit Audit ---
+  router.get('/symbols', (req, res) => {
+    try {
+      res.json(symbols.getProjectSymbols(String(req.query.projectId || '')));
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.post('/symbols/scan', (req, res) => {
+    try {
+      res.json(
+        symbols.scanProject(
+          String(req.body?.projectId || ''),
+          req.body?.mainTex ? String(req.body.mainTex) : undefined,
+        ),
+      );
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.put('/symbols/item', (req, res) => {
+    try {
+      res.json(
+        symbols.upsertSymbolItem(String(req.body?.projectId || ''), {
+          id: typeof req.body?.id === 'string' ? req.body.id : undefined,
+          symbol: String(req.body?.symbol || ''),
+          meaning: String(req.body?.meaning || ''),
+          dimension: typeof req.body?.dimension === 'string' ? req.body.dimension : undefined,
+          category: typeof req.body?.category === 'string' ? (req.body.category as any) : undefined,
+          confirmed: typeof req.body?.confirmed === 'boolean' ? req.body.confirmed : undefined,
+        }),
+      );
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.delete('/symbols/item/:id', (req, res) => {
+    try {
+      res.json(
+        symbols.deleteSymbolItem(
+          String(req.query.projectId || req.body?.projectId || ''),
+          String(req.params.id || ''),
+        ),
+      );
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.put('/symbols/inject', (req, res) => {
+    try {
+      res.json(
+        symbols.setInjectIntoAgent(
+          String(req.body?.projectId || ''),
+          req.body?.injectIntoAgent === true,
+        ),
+      );
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  // --- 5. IEEE Reviewer Rebuttal / Response Letter Workflow ---
+  router.get('/rebuttal/rounds', (req, res) => {
+    try {
+      const rounds = rebuttal.listRounds(String(req.query.projectId || ''));
+      res.json({rounds});
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.post('/rebuttal/rounds', (req, res) => {
+    try {
+      const projectId = String(req.body?.projectId || '');
+      const round = rebuttal.createRound({
+        projectId,
+        title: String(req.body?.title || ''),
+        journalName: typeof req.body?.journalName === 'string' ? req.body.journalName : undefined,
+        manuscriptId: typeof req.body?.manuscriptId === 'string' ? req.body.manuscriptId : undefined,
+      });
+      res.json({round, rounds: rebuttal.listRounds(projectId)});
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.delete('/rebuttal/rounds/:id', (req, res) => {
+    try {
+      const projectId = String(req.query.projectId || req.body?.projectId || '');
+      rebuttal.deleteRound(projectId, String(req.params.id || ''));
+      res.json({ok: true, rounds: rebuttal.listRounds(projectId)});
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.post('/rebuttal/parse', (req, res) => {
+    try {
+      const projectId = String(req.body?.projectId || '');
+      const result = rebuttal.parseIntoRound({
+        projectId,
+        roundId: typeof req.body?.roundId === 'string' ? req.body.roundId : undefined,
+        roundTitle: typeof req.body?.roundTitle === 'string' ? req.body.roundTitle : undefined,
+        journalName: typeof req.body?.journalName === 'string' ? req.body.journalName : undefined,
+        manuscriptId: typeof req.body?.manuscriptId === 'string' ? req.body.manuscriptId : undefined,
+        rawText: String(req.body?.rawText || ''),
+        autoLocate: req.body?.autoLocate !== false,
+      });
+      res.json({...result, rounds: rebuttal.listRounds(projectId)});
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.post('/rebuttal/items', (req, res) => {
+    try {
+      const projectId = String(req.body?.projectId || '');
+      const item = rebuttal.addItem({
+        projectId,
+        roundId: String(req.body?.roundId || ''),
+        reviewerLabel: typeof req.body?.reviewerLabel === 'string' ? req.body.reviewerLabel : undefined,
+        commentIndex: typeof req.body?.commentIndex === 'string' ? req.body.commentIndex : undefined,
+        originalComment: String(req.body?.originalComment || ''),
+        manuscriptLocation:
+          typeof req.body?.manuscriptLocation === 'string' ? req.body.manuscriptLocation : undefined,
+      });
+      res.json({item, rounds: rebuttal.listRounds(projectId)});
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.put('/rebuttal/items/:id', (req, res) => {
+    try {
+      const projectId = String(req.body?.projectId || '');
+      const item = rebuttal.updateItem(projectId, String(req.params.id || ''), {
+        reviewerLabel: typeof req.body?.reviewerLabel === 'string' ? req.body.reviewerLabel : undefined,
+        commentIndex: typeof req.body?.commentIndex === 'string' ? req.body.commentIndex : undefined,
+        originalComment:
+          typeof req.body?.originalComment === 'string' ? req.body.originalComment : undefined,
+        status: typeof req.body?.status === 'string' ? (req.body.status as any) : undefined,
+        manuscriptLocation:
+          typeof req.body?.manuscriptLocation === 'string' ? req.body.manuscriptLocation : undefined,
+        revisionSummary:
+          typeof req.body?.revisionSummary === 'string' ? req.body.revisionSummary : undefined,
+        responseDraft:
+          typeof req.body?.responseDraft === 'string' ? req.body.responseDraft : undefined,
+      });
+      res.json({item, rounds: rebuttal.listRounds(projectId)});
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.delete('/rebuttal/items/:id', (req, res) => {
+    try {
+      const projectId = String(req.query.projectId || req.body?.projectId || '');
+      rebuttal.deleteItem(projectId, String(req.params.id || ''));
+      res.json({ok: true, rounds: rebuttal.listRounds(projectId)});
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.post('/rebuttal/items/:id/locate', (req, res) => {
+    try {
+      const projectId = String(req.body?.projectId || '');
+      const item = rebuttal.locateItemInManuscript(projectId, String(req.params.id || ''));
+      res.json({item, rounds: rebuttal.listRounds(projectId)});
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.get('/rebuttal/items/:id/draft-estimate', async (req, res) => {
+    try {
+      const projectId = String(req.query.projectId || '');
+      const userGuidance =
+        typeof req.query.userGuidance === 'string' ? req.query.userGuidance : undefined;
+      const estimate = await rebuttal.estimateItemDraft(
+        projectId,
+        String(req.params.id || ''),
+        userGuidance,
+      );
+      res.json(estimate);
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.post('/rebuttal/items/:id/draft', async (req, res) => {
+    try {
+      const projectId = String(req.body?.projectId || '');
+      const item = await rebuttal.draftItemResponse(projectId, String(req.params.id || ''), {
+        confirm: req.body?.confirm === true,
+        userGuidance: typeof req.body?.userGuidance === 'string' ? req.body.userGuidance : undefined,
+      });
+      res.json({item, rounds: rebuttal.listRounds(projectId)});
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.post('/rebuttal/items/:id/draft-cancel', (req, res) => {
+    try {
+      res.json(rebuttal.cancelItemDraft(String(req.params.id || '')));
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.get('/rebuttal/rounds/:id/export', (req, res) => {
+    try {
+      const projectId = String(req.query.projectId || '');
+      const format = req.query.format === 'md' ? 'md' : 'tex';
+      const exported = rebuttal.exportRound(projectId, String(req.params.id || ''), format);
+      if (req.query.download === '1') {
+        res.setHeader('Content-Type', exported.mimeType);
+        res.setHeader('Content-Disposition', `attachment; filename="${exported.fileName}"`);
+        res.send(exported.content);
+        return;
+      }
+      res.json(exported);
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
   return {
     router,
     files,
@@ -697,10 +971,13 @@ export function createIde(
     acronyms,
     knowledge,
     skills,
+    symbols,
+    rebuttal,
     db,
     close: () => {
       terminal.close();
       agent.close();
+      rebuttal.close();
       knowledge.close();
       skills.close();
       db.close();

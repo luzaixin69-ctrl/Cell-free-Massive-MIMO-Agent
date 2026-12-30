@@ -821,3 +821,136 @@ test('smoothly migrates legacy SQLite knowledge_syntheses table without source_i
     tmp.cleanup();
   }
 });
+
+test('saves AI replies as 0-token saved-note cards into SQLite FTS5, recalls in search, participates in multi-source synthesis, persists across reopen, and deletes cleanly', async () => {
+  const tmp = tempDir('kb-saved-note-');
+  const settings = new ModelSettingsStore(tmp.dir, () => undefined);
+  const runner = createKnowledgeModelRunner(settings);
+
+  const mockServer = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => {
+      body += c;
+    });
+    req.on('end', () => {
+      res.writeHead(200, {'Content-Type': 'application/json'});
+      res.end(
+        JSON.stringify({
+          id: 'mock-note-synth',
+          model: 'mock-note-model',
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: 'assistant',
+                content: JSON.stringify([
+                  {
+                    category: '系统模型对比',
+                    title: '对话沉淀与专题卡融合对比',
+                    content: '结合对话沉淀卡中的耦合相移推导笔记与内置专题导览卡。',
+                    sourceRefs: '[对话沉淀卡] STAR-RIS 耦合相移备忘; [专题卡]',
+                  },
+                ]),
+              },
+              finish_reason: 'stop',
+            },
+          ],
+        }),
+      );
+    });
+  });
+
+  await new Promise<void>((r) => mockServer.listen(0, '127.0.0.1', r));
+  const port = (mockServer.address() as AddressInfo).port;
+  settings.update({
+    mode: 'openai-compatible',
+    baseUrl: `http://127.0.0.1:${port}/v1`,
+    apiKey: 'mock-key',
+    model: 'mock-note-model',
+  });
+
+  const store = new KnowledgeStore(tmp.dir, runner);
+  try {
+    // 1. Save note (0 Token) into existing topic 'swipt'
+    const note = store.saveNote({
+      title: 'STAR-RIS 耦合相移推导备忘',
+      content:
+        '关键结论：无源无损 STAR-RIS 的透射系数与反射系数满足 |theta_t|^2 + |theta_r|^2 = 1 与正交相位约束 Re(theta_t * theta_r*) = 0，代号 savnotexyz901。',
+      topicId: 'swipt',
+      tags: ['STAR-RIS', '耦合相移'],
+      sessionId: 'sess-demo-1',
+      sourceLabel: '对话沉淀 · 读一下目录',
+    });
+    assert.ok(note.id.startsWith('note-'));
+    assert.equal(note.topicId, 'swipt');
+    assert.equal(note.sourceLabel, '对话沉淀 · 读一下目录');
+    assert.deepEqual(note.tags, ['STAR-RIS', '耦合相移']);
+
+    // 2. Immediately searchable via SQLite FTS5 & returns saved-note layer + context reader
+    store.setMountedTopics(['swipt']);
+    const searchRes = store.search({query: 'savnotexyz901'});
+    assert.equal(searchRes.hits.length, 1);
+    assert.equal(searchRes.hits[0].layer, 'saved-note');
+    assert.equal(searchRes.hits[0].sourceId, note.id);
+    assert.ok(searchRes.hits[0].citationLabel.includes('对话沉淀卡'));
+
+    const ctx = store.getContext({sourceId: note.id, chunkId: searchRes.hits[0].chunkId});
+    assert.equal(ctx.layer, 'saved-note');
+    assert.ok(ctx.fullText.includes('savnotexyz901'));
+
+    // 3. Available in getCompileSources and participates in multi-source synthesis compilation
+    const sources = store.getCompileSources();
+    assert.equal(sources.counts.savedNotes, 1);
+    assert.equal(sources.savedNotes[0].id, note.id);
+
+    const firstCardId = sources.builtinCards[0].id;
+    const est = await store.estimateBatchCompilation({
+      sources: [
+        {kind: 'saved-note', id: note.id},
+        {kind: 'builtin-card', id: firstCardId},
+      ],
+    });
+    assert.equal(est.sources.length, 2);
+    assert.equal(est.sources[0].kind, 'saved-note');
+
+    const job = await store.startBatchSynthesisCompilation({
+      sources: [
+        {kind: 'saved-note', id: note.id},
+        {kind: 'builtin-card', id: firstCardId},
+      ],
+      targetTopicId: 'swipt',
+      sampleTitle: '对话沉淀融合汇总样本',
+      confirm: true,
+    });
+    let finalJob = job;
+    for (let i = 0; i < 40 && finalJob.status === 'running'; i++) {
+      await new Promise((r) => setTimeout(r, 30));
+      finalJob = store.getCompileJob(job.id);
+    }
+    assert.equal(finalJob.status, 'completed');
+
+    // 4. Persists across SQLite reopen
+    store.close();
+    const reopened = new KnowledgeStore(tmp.dir, runner);
+    try {
+      const ov = reopened.getOverview();
+      assert.equal(ov.notes.length, 1);
+      assert.equal(ov.notes[0].id, note.id);
+
+      const hitAfter = reopened.search({query: 'savnotexyz901', topicIds: ['swipt']});
+      assert.equal(hitAfter.hits.length, 1);
+
+      // 5. Delete note cleans both knowledge_notes and FTS5 index
+      reopened.deleteNote(note.id);
+      assert.equal(reopened.getOverview().notes.length, 0);
+      const afterDel = reopened.search({query: 'savnotexyz901', topicIds: ['swipt']});
+      assert.equal(afterDel.hits.length, 0);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    store.close();
+    await new Promise<void>((r) => mockServer.close(() => r()));
+    tmp.cleanup();
+  }
+});

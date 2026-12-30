@@ -25,7 +25,37 @@ import {
 
 export type SynthesisMode = 'comparative-synthesis' | 'method-benchmark' | 'survey-brief';
 
-export type CompileSourceKind = 'document' | 'book-chapter' | 'builtin-card' | 'synthesis';
+export type CompileSourceKind =
+  | 'document'
+  | 'book-chapter'
+  | 'builtin-card'
+  | 'synthesis'
+  | 'saved-note';
+
+export type SavedKnowledgeNote = {
+  id: string;
+  topicId: string;
+  title: string;
+  content: string;
+  tags: string[];
+  sessionId?: string;
+  sourceLabel: string;
+  charCount: number;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type SavedNoteSource = {
+  id: string;
+  kind: 'saved-note';
+  title: string;
+  topicId: string;
+  topicName: string;
+  sourceLabel: string;
+  tags: string[];
+  charCount: number;
+  createdAt: string;
+};
 
 export type CompileSourceRef = {
   kind: CompileSourceKind;
@@ -109,11 +139,13 @@ export type CompileSourcesPayload = {
   }>;
   documents: DocumentSource[];
   syntheses: SynthesisSource[];
+  savedNotes?: SavedNoteSource[];
   counts: {
     bookChapters: number;
     builtinCards: number;
     documents: number;
     syntheses: number;
+    savedNotes?: number;
     total: number;
   };
 };
@@ -219,6 +251,7 @@ export type KnowledgeOverview = {
     }>;
   }>;
   syntheses?: SynthesisSample[];
+  notes?: SavedKnowledgeNote[];
   compileSources?: CompileSourcesPayload;
   activeJobs: CompileJob[];
 };
@@ -248,7 +281,13 @@ type SearchHit = {
   sourceTitle: string;
   topicId: string;
   topicName: string;
-  layer: 'builtin-book' | 'builtin-card' | 'raw-text' | 'compiled-card' | 'compiled-synthesis';
+  layer:
+    | 'builtin-book'
+    | 'builtin-card'
+    | 'raw-text'
+    | 'compiled-card'
+    | 'compiled-synthesis'
+    | 'saved-note';
   chapter?: string;
   section?: string;
   pdfPage?: number;
@@ -323,7 +362,8 @@ function parseSourceKey(key: string): CompileSourceRef | null {
     kind !== 'document' &&
     kind !== 'book-chapter' &&
     kind !== 'builtin-card' &&
-    kind !== 'synthesis'
+    kind !== 'synthesis' &&
+    kind !== 'saved-note'
   ) {
     return null;
   }
@@ -338,6 +378,8 @@ function sourceKindBadge(kind: CompileSourceKind): {label: string; cls: string} 
       return {label: '专题卡', cls: 'src-card'};
     case 'synthesis':
       return {label: '汇总样本', cls: 'src-synth'};
+    case 'saved-note':
+      return {label: '对话沉淀卡', cls: 'src-note'};
     case 'document':
     default:
       return {label: '导入论文', cls: 'src-doc'};
@@ -376,6 +418,8 @@ function layerBadge(layer: SearchHit['layer']): {label: string; cls: string} {
       return {label: '内置领域导览卡', cls: 'layer-card'};
     case 'compiled-synthesis':
       return {label: '多文献汇总样本', cls: 'layer-synthesis'};
+    case 'saved-note':
+      return {label: '对话沉淀卡', cls: 'layer-note'};
     case 'compiled-card':
       return {label: 'AI 知识卡', cls: 'layer-compiled'};
     case 'raw-text':
@@ -491,6 +535,7 @@ export default function KnowledgePanel({
     for (const c of compileSources.builtinCards) valid.add(makeSourceKey('builtin-card', c.id));
     for (const d of compileSources.documents) valid.add(makeSourceKey('document', d.id));
     for (const s of compileSources.syntheses) valid.add(makeSourceKey('synthesis', s.id));
+    for (const n of compileSources.savedNotes || []) valid.add(makeSourceKey('saved-note', n.id));
     setSelectedSourceKeys((prev) => {
       let changed = false;
       const next = new Set<string>();
@@ -795,6 +840,19 @@ export default function KnowledgePanel({
         });
       }
     }
+    for (const n of compileSources.savedNotes || []) {
+      const key = makeSourceKey('saved-note', n.id);
+      if (selectedSourceKeys.has(key)) {
+        items.push({
+          key,
+          kind: 'saved-note',
+          id: n.id,
+          title: n.title,
+          meta: n.sourceLabel,
+          topicId: n.topicId,
+        });
+      }
+    }
     return items;
   }, [compileSources, selectedSourceKeys]);
 
@@ -804,6 +862,7 @@ export default function KnowledgePanel({
       'builtin-card': 0,
       document: 0,
       synthesis: 0,
+      'saved-note': 0,
     };
     for (const item of selectedSourceDetails) {
       counts[item.kind] += 1;
@@ -922,6 +981,7 @@ export default function KnowledgePanel({
     [overview],
   );
   const syntheses = overview?.syntheses || [];
+  const savedNotes = overview?.notes || [];
 
   return (
     <div className="research-panel-wrap">
@@ -1188,6 +1248,64 @@ export default function KnowledgePanel({
             </div>
           )}
 
+          {/* Mounted Saved Notes (AI Reply -> One-Click Knowledge Cards) */}
+          {overview && savedNotes.some((n) => mountedTopicIdsSet.has(n.topicId)) && (
+            <div className="rp-subtopic-guide">
+              <div className="rp-section-head">
+                <h4>对话沉淀知识卡（0 Token 记忆沉淀）</h4>
+                <small>来自 AI 对话一键保存，可直接检索、自动注入新对话，也支持参与多源汇总编译。</small>
+              </div>
+              {savedNotes
+                .filter((n) => mountedTopicIdsSet.has(n.topicId))
+                .map((note) => {
+                  const topicName =
+                    overview.topics.find((t) => t.id === note.topicId)?.shortName || note.topicId;
+                  return (
+                    <details className="rp-guide-card is-saved-note" key={note.id}>
+                      <summary>
+                        <span className="rp-layer-pill layer-note">对话沉淀卡</span>
+                        <b>{note.title}</b>
+                        <span className="rp-hit-topic">{topicName}</span>
+                        <small>{note.sourceLabel}</small>
+                      </summary>
+                      <p className="rp-saved-note-body">{note.content}</p>
+                      <div className="rp-saved-note-foot">
+                        <div className="rp-tag-row">
+                          {note.tags.map((tg) => (
+                            <span className="rp-skill-tag" key={tg}>
+                              #{tg}
+                            </span>
+                          ))}
+                        </div>
+                        <button
+                          type="button"
+                          className="rp-mini-btn danger"
+                          aria-label={`删除对话沉淀卡 ${note.title}`}
+                          onClick={async () => {
+                            if (!window.confirm(`确认删除对话沉淀卡「${note.title}」吗？`)) return;
+                            try {
+                              const res = await ideReq<{overview: KnowledgeOverview}>(
+                                `/knowledge/notes/${encodeURIComponent(note.id)}`,
+                                undefined,
+                                'DELETE',
+                              );
+                              onOverviewChange(res.overview);
+                              onNotify(`已删除对话沉淀卡「${note.title}」。`);
+                            } catch (e) {
+                              setError((e as Error).message);
+                            }
+                          }}
+                        >
+                          <Trash2 size={12} />
+                          <span>删除</span>
+                        </button>
+                      </div>
+                    </details>
+                  );
+                })}
+            </div>
+          )}
+
           {/* Mounted Synthesis Samples Preview */}
           {overview && syntheses.some((s) => mountedTopicIdsSet.has(s.topicId)) && (
             <div className="rp-subtopic-guide">
@@ -1427,6 +1545,11 @@ export default function KnowledgePanel({
                     kind: 'synthesis' as const,
                     label: '已有汇总样本',
                     total: compileSources?.counts.syntheses ?? syntheses.length,
+                  },
+                  {
+                    kind: 'saved-note' as const,
+                    label: '对话沉淀卡',
+                    total: compileSources?.counts.savedNotes ?? savedNotes.length,
                   },
                 ]
               ).map((tab) => {
@@ -1887,6 +2010,113 @@ export default function KnowledgePanel({
               </div>
             )}
 
+            {/* Tab Pane: Saved Notes from AI Replies */}
+            {sourceGroupTab === 'saved-note' && (
+              <div className="rp-source-pane">
+                {savedNotes.length === 0 ? (
+                  <div className="rp-empty-card">
+                    <FilePlus2 size={17} />
+                    <div>
+                      <strong>暂无对话沉淀卡</strong>
+                      <p>
+                        在任意 AI 完整回复底部点击「存为知识卡」（0 Token 秒存），即可沉淀为知识卡并在此勾选参与多源汇总编译。
+                      </p>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div className="rp-source-toolbar">
+                      <span className="rp-source-hint">
+                        共 {savedNotes.length} 张对话沉淀卡，可与专著章节、专题卡或导入论文任意混选编译
+                      </span>
+                      <div className="rp-source-toolbar-btns">
+                        <button
+                          type="button"
+                          className="rp-mini-btn"
+                          onClick={() =>
+                            batchToggleSources(
+                              savedNotes.map((n) => ({kind: 'saved-note', id: n.id})),
+                              true,
+                            )
+                          }
+                        >
+                          全选沉淀卡
+                        </button>
+                        <button
+                          type="button"
+                          className="rp-mini-btn"
+                          onClick={() =>
+                            batchToggleSources(
+                              savedNotes.map((n) => ({kind: 'saved-note', id: n.id})),
+                              false,
+                            )
+                          }
+                        >
+                          取消本组
+                        </button>
+                      </div>
+                    </div>
+                    <div className="rp-source-list">
+                      {savedNotes.map((note) => {
+                        const checked = selectedSourceKeys.has(makeSourceKey('saved-note', note.id));
+                        const topicName =
+                          overview?.topics.find((t) => t.id === note.topicId)?.shortName ||
+                          note.topicId;
+                        return (
+                          <div
+                            key={note.id}
+                            className={`rp-source-row ${checked ? 'is-selected' : ''}`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleSelectSource('saved-note', note.id)}
+                              aria-label={`勾选对话沉淀卡 ${note.title}`}
+                            />
+                            <span className="rp-src-pill src-note">对话沉淀卡</span>
+                            <div
+                              className="rp-source-row-main"
+                              onClick={() => toggleSelectSource('saved-note', note.id)}
+                            >
+                              <div className="rp-source-row-title">
+                                <strong>{note.title}</strong>
+                                <span className="rp-hit-topic">{topicName}</span>
+                              </div>
+                              <small>
+                                {note.sourceLabel} · {note.charCount.toLocaleString()} 字
+                              </small>
+                            </div>
+                            <button
+                              type="button"
+                              className="rp-mini-btn danger"
+                              aria-label={`删除对话沉淀卡 ${note.title}`}
+                              onClick={async (e) => {
+                                e.stopPropagation();
+                                if (!window.confirm(`确认删除对话沉淀卡「${note.title}」吗？`))
+                                  return;
+                                try {
+                                  const res = await ideReq<{overview: KnowledgeOverview}>(
+                                    `/knowledge/notes/${encodeURIComponent(note.id)}`,
+                                    undefined,
+                                    'DELETE',
+                                  );
+                                  onOverviewChange(res.overview);
+                                } catch (err) {
+                                  setError((err as Error).message);
+                                }
+                              }}
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
             {/* Persistent Cross-Group Selection Summary Bar */}
             <div className="rp-compile-summary-bar">
               <div className="rp-compile-summary-top">
@@ -1914,6 +2144,11 @@ export default function KnowledgePanel({
                       {selectedCountByKind.synthesis > 0 && (
                         <span className="rp-src-pill src-synth">
                           汇总样本 ×{selectedCountByKind.synthesis}
+                        </span>
+                      )}
+                      {selectedCountByKind['saved-note'] > 0 && (
+                        <span className="rp-src-pill src-note">
+                          对话沉淀卡 ×{selectedCountByKind['saved-note']}
                         </span>
                       )}
                       <button
