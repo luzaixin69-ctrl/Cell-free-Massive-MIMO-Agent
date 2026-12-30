@@ -307,6 +307,10 @@ export function createIde(
     res.json(knowledge.getOverview());
   });
 
+  router.get('/knowledge/compile-sources', (_req, res) => {
+    res.json(knowledge.getCompileSources());
+  });
+
   router.put('/knowledge/mounted', (req, res) => {
     try {
       const topicIds = Array.isArray(req.body?.topicIds) ? req.body.topicIds : [];
@@ -497,9 +501,18 @@ export function createIde(
 
   router.post('/knowledge/compile-batch/estimate', async (req, res) => {
     try {
-      const docIds = Array.isArray(req.body?.docIds) ? req.body.docIds.map(String) : [];
+      const sources = Array.isArray(req.body?.sources) ? req.body.sources : undefined;
+      const docIds = Array.isArray(req.body?.docIds) ? req.body.docIds.map(String) : undefined;
+      const documentIds = Array.isArray(req.body?.documentIds)
+        ? req.body.documentIds.map(String)
+        : undefined;
       const mode = typeof req.body?.mode === 'string' ? (req.body.mode as any) : undefined;
-      const estimate = await knowledge.estimateBatchCompilation({docIds, mode});
+      const estimate = await knowledge.estimateBatchCompilation({
+        sources,
+        docIds,
+        documentIds,
+        mode,
+      });
       res.json(estimate);
     } catch (e) {
       sendError(res, e);
@@ -508,9 +521,15 @@ export function createIde(
 
   router.post('/knowledge/compile-batch', async (req, res) => {
     try {
-      const docIds = Array.isArray(req.body?.docIds) ? req.body.docIds.map(String) : [];
-      const job = await knowledge.startBatchCompilation({
+      const sources = Array.isArray(req.body?.sources) ? req.body.sources : undefined;
+      const docIds = Array.isArray(req.body?.docIds) ? req.body.docIds.map(String) : undefined;
+      const documentIds = Array.isArray(req.body?.documentIds)
+        ? req.body.documentIds.map(String)
+        : undefined;
+      const job = await knowledge.startBatchSynthesisCompilation({
+        sources,
         docIds,
+        documentIds,
         targetTopicId: typeof req.body?.targetTopicId === 'string' ? req.body.targetTopicId : undefined,
         newTopicName: typeof req.body?.newTopicName === 'string' ? req.body.newTopicName : undefined,
         sampleTitle: typeof req.body?.sampleTitle === 'string' ? req.body.sampleTitle : undefined,

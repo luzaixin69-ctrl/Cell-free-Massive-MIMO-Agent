@@ -40,6 +40,99 @@ export type KnowledgeLayer =
 
 export type SynthesisMode = 'comparative-synthesis' | 'method-benchmark' | 'survey-brief';
 
+export type CompileSourceKind = 'document' | 'book-chapter' | 'builtin-card' | 'synthesis';
+
+export type CompileSourceRef = {
+  kind: CompileSourceKind;
+  id: string;
+};
+
+export type SynthesisSourceItem = {
+  kind: CompileSourceKind;
+  id: string;
+  title: string;
+  kindLabel: string;
+  meta?: string;
+  topicId?: string;
+  topicName?: string;
+};
+
+export type BookChapterSource = {
+  id: string;
+  kind: 'book-chapter';
+  title: string;
+  pageRange: string;
+  startPage: number;
+  endPage: number;
+  printedStartPage?: number;
+  printedEndPage?: number;
+  pageCount: number;
+  chunkCount: number;
+  charCount: number;
+  topicId: 'cell-free-book';
+  topicName: string;
+};
+
+export type BuiltinCardSource = {
+  id: string;
+  kind: 'builtin-card';
+  title: string;
+  category: string;
+  topicId: string;
+  topicName: string;
+  charCount: number;
+  sourceLabel: string;
+};
+
+export type DocumentSource = {
+  id: string;
+  kind: 'document';
+  title: string;
+  fileName: string;
+  fileType: 'pdf' | 'tex' | 'md' | 'txt';
+  topicId: string;
+  topicName: string;
+  charCount: number;
+  pageCount?: number;
+  rawChunkCount: number;
+  compiledCardCount: number;
+};
+
+export type SynthesisSource = {
+  id: string;
+  kind: 'synthesis';
+  title: string;
+  mode: SynthesisMode;
+  topicId: string;
+  topicName: string;
+  cardCount: number;
+  charCount: number;
+  sourceCount: number;
+  sourceItems: SynthesisSourceItem[];
+  createdAt: string;
+};
+
+export type CompileSourcesPayload = {
+  bookIndexed: boolean;
+  bookTitle: string;
+  bookChapters: BookChapterSource[];
+  builtinCards: BuiltinCardSource[];
+  builtinCardGroups: Array<{
+    topicId: string;
+    topicName: string;
+    cards: BuiltinCardSource[];
+  }>;
+  documents: DocumentSource[];
+  syntheses: SynthesisSource[];
+  counts: {
+    bookChapters: number;
+    builtinCards: number;
+    documents: number;
+    syntheses: number;
+    total: number;
+  };
+};
+
 export type SynthesisCard = {
   id: string;
   category: string;
@@ -55,6 +148,7 @@ export type SynthesisSample = {
   mode: SynthesisMode;
   sourceDocIds: string[];
   sourceDocTitles: string[];
+  sourceItems?: SynthesisSourceItem[];
   cards: SynthesisCard[];
   createdAt: string;
   model: string;
@@ -170,6 +264,8 @@ export type CompileJob = {
   kind?: 'single' | 'batch';
   docId: string;
   docIds?: string[];
+  sources?: CompileSourceRef[];
+  sourceCount?: number;
   docTitle: string;
   targetTopicId?: string;
   synthesisId?: string;
@@ -350,7 +446,13 @@ function detectBookPageHeading(
     const line = lines[i];
     if (/^[1-7]$/.test(line) && i + 1 < lines.length && MONOGRAPH_CHAPTERS[line]) {
       const next = lines[i + 1];
-      if (next.length >= 6 && next.length <= 65 && /^[A-Z]/.test(next)) {
+      const expectedTitle = MONOGRAPH_CHAPTERS[line].replace(/^Section\s+\d+:\s*/i, '').toLowerCase();
+      if (
+        next.length >= 6 &&
+        next.length <= 65 &&
+        /^[A-Z]/.test(next) &&
+        next.toLowerCase().includes(expectedTitle.split(' ')[0])
+      ) {
         chapter = MONOGRAPH_CHAPTERS[line];
         section = chapter;
       }
@@ -1043,13 +1145,26 @@ export class KnowledgeStore {
           for (const r of rows) {
             let sourceDocIds: string[] = [];
             let sourceDocTitles: string[] = [];
+            let sourceItems: SynthesisSourceItem[] = [];
             let cards: SynthesisCard[] = [];
             try {
               sourceDocIds = JSON.parse(String(r.source_doc_ids_json || '[]'));
               sourceDocTitles = JSON.parse(String(r.source_doc_titles_json || '[]'));
               cards = JSON.parse(String(r.cards_json || '[]'));
+              if (typeof r.source_items_json === 'string' && r.source_items_json.trim()) {
+                const parsedItems = JSON.parse(r.source_items_json);
+                if (Array.isArray(parsedItems)) sourceItems = parsedItems;
+              }
             } catch {
               // ignore malformed json
+            }
+            if (sourceItems.length === 0 && sourceDocIds.length > 0) {
+              sourceItems = sourceDocIds.map((id, idx) => ({
+                kind: 'document' as const,
+                id,
+                title: sourceDocTitles[idx] || id,
+                kindLabel: compileSourceKindLabel('document'),
+              }));
             }
             const sample: SynthesisSample = {
               id: String(r.id),
@@ -1058,6 +1173,7 @@ export class KnowledgeStore {
               mode: (r.mode || 'comparative-synthesis') as SynthesisMode,
               sourceDocIds,
               sourceDocTitles,
+              sourceItems,
               cards,
               createdAt: String(r.created_at),
               model: String(r.model || ''),
@@ -1091,7 +1207,12 @@ export class KnowledgeStore {
   }
 
   private buildSynthesisChunks(sample: SynthesisSample): IndexedChunk[] {
-    const sourceList = sample.sourceDocTitles.join('、');
+    const sourceList =
+      sample.sourceItems && sample.sourceItems.length > 0
+        ? sample.sourceItems
+            .map((item) => `[${item.kindLabel}] ${item.title}${item.meta ? `（${item.meta}）` : ''}`)
+            .join('、')
+        : sample.sourceDocTitles.join('、');
     return sample.cards.map((card) => ({
       id: `${sample.id}::synth::${card.id}`,
       sourceId: sample.id,
@@ -1100,19 +1221,28 @@ export class KnowledgeStore {
       layer: 'compiled-synthesis',
       cardCategory: card.category,
       section: card.sourceRefs || sourceList,
-      text: `${card.title}\n${card.content}\n来源文献：${card.sourceRefs || sourceList}`,
+      text: `${card.title}\n${card.content}\n来源资料：${card.sourceRefs || sourceList}`,
     }));
   }
 
   private persistSynthesisToDb(sample: SynthesisSample) {
     if (!this.db.available) return;
     const chunks = this.buildSynthesisChunks(sample);
+    const items: SynthesisSourceItem[] =
+      sample.sourceItems && sample.sourceItems.length > 0
+        ? sample.sourceItems
+        : sample.sourceDocIds.map((id, idx) => ({
+            kind: 'document' as const,
+            id,
+            title: sample.sourceDocTitles[idx] || id,
+            kindLabel: compileSourceKindLabel('document'),
+          }));
     this.db.transaction((db) => {
       db.prepare(`
         INSERT OR REPLACE INTO knowledge_syntheses (
           id, topic_id, title, mode, source_doc_ids_json, source_doc_titles_json,
-          cards_json, created_at, model, total_input_chars, estimated_tokens
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          source_items_json, cards_json, created_at, model, total_input_chars, estimated_tokens
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         sample.id,
         sample.topicId,
@@ -1120,6 +1250,7 @@ export class KnowledgeStore {
         sample.mode,
         JSON.stringify(sample.sourceDocIds),
         JSON.stringify(sample.sourceDocTitles),
+        JSON.stringify(items),
         JSON.stringify(sample.cards),
         sample.createdAt,
         sample.model,
@@ -1321,6 +1452,213 @@ export class KnowledgeStore {
     return {ok: true};
   }
 
+  private buildSmoothedBookChapters(): Array<{
+    info: BookChapterSource;
+    pages: BookPageRecord[];
+  }> {
+    if (!this.bookIndex || this.bookIndex.pages.length === 0) return [];
+    const sortedPages = [...this.bookIndex.pages].sort((a, b) => a.pdfPage - b.pdfPage);
+    const topicName =
+      BUILTIN_TOPICS.find((t) => t.id === 'cell-free-book')?.shortName || 'Cell-Free 核心专著';
+
+    // Smooth sporadic 1-2 page false-positive heading jumps in monograph extraction
+    // while preserving the real contiguous chapter progression.
+    const assignedChapter: string[] = [];
+    let currentChapter = sortedPages[0].chapter;
+    let currentRank = getMonographChapterRank(currentChapter);
+
+    for (let i = 0; i < sortedPages.length; i++) {
+      const rawChap = sortedPages[i].chapter;
+      const rawRank = getMonographChapterRank(rawChap);
+
+      if (rawChap === currentChapter) {
+        assignedChapter.push(currentChapter);
+        continue;
+      }
+
+      // Backward regression to an earlier chapter (e.g. numbered list/equation matched "1." or "2.")
+      if (rawRank >= 0 && currentRank >= 0 && rawRank < currentRank) {
+        assignedChapter.push(currentChapter);
+        continue;
+      }
+
+      // Short 1-2 page forward blip that immediately reverts back to currentChapter
+      const next1 = i + 1 < sortedPages.length ? sortedPages[i + 1].chapter : undefined;
+      const next2 = i + 2 < sortedPages.length ? sortedPages[i + 2].chapter : undefined;
+      if (
+        rawRank > currentRank &&
+        (next1 === currentChapter || (next1 === rawChap && next2 === currentChapter))
+      ) {
+        assignedChapter.push(currentChapter);
+        continue;
+      }
+
+      currentChapter = rawChap;
+      if (rawRank >= 0) currentRank = rawRank;
+      assignedChapter.push(currentChapter);
+    }
+
+    const grouped = new Map<string, BookPageRecord[]>();
+    for (let i = 0; i < sortedPages.length; i++) {
+      const chap = assignedChapter[i];
+      if (!grouped.has(chap)) grouped.set(chap, []);
+      grouped.get(chap)!.push(sortedPages[i]);
+    }
+
+    // Count real chunks per pdfPage for accurate chapter chunk counts
+    const chunksPerPage = new Map<number, number>();
+    for (const ch of this.bookIndex.chunks) {
+      if (typeof ch.pdfPage === 'number') {
+        chunksPerPage.set(ch.pdfPage, (chunksPerPage.get(ch.pdfPage) || 0) + 1);
+      }
+    }
+
+    const skipBoilerplate = new Set(['Front Matter', 'Acknowledgements', 'References']);
+    const allEntries = [...grouped.entries()];
+    const substantiveEntries = allEntries.filter(([title]) => !skipBoilerplate.has(title));
+    const chosenEntries = substantiveEntries.length > 0 ? substantiveEntries : allEntries;
+
+    const usedIds = new Set<string>();
+    return chosenEntries.map(([title, pages]) => {
+      let baseId = buildBookChapterId(title);
+      let id = baseId;
+      let suffix = 2;
+      while (usedIds.has(id)) {
+        id = `${baseId}-${suffix++}`;
+      }
+      usedIds.add(id);
+
+      const startPage = pages[0].pdfPage;
+      const endPage = pages[pages.length - 1].pdfPage;
+      const printedPages = pages
+        .map((p) => p.printedPage)
+        .filter((n): n is number => typeof n === 'number');
+      const printedStartPage = printedPages.length > 0 ? Math.min(...printedPages) : undefined;
+      const printedEndPage = printedPages.length > 0 ? Math.max(...printedPages) : undefined;
+      const pdfRange = startPage === endPage ? `p. ${startPage}` : `p. ${startPage}–${endPage}`;
+      const printedRange =
+        printedStartPage !== undefined && printedEndPage !== undefined
+          ? printedStartPage === printedEndPage
+            ? `（原书 ${printedStartPage}）`
+            : `（原书 ${printedStartPage}–${printedEndPage}）`
+          : '';
+      const chunkCount = pages.reduce((sum, p) => sum + (chunksPerPage.get(p.pdfPage) || 0), 0);
+      const charCount = pages.reduce((sum, p) => sum + p.text.length, 0);
+
+      return {
+        info: {
+          id,
+          kind: 'book-chapter' as const,
+          title,
+          pageRange: `${pdfRange}${printedRange}`,
+          startPage,
+          endPage,
+          printedStartPage,
+          printedEndPage,
+          pageCount: pages.length,
+          chunkCount,
+          charCount,
+          topicId: 'cell-free-book' as const,
+          topicName,
+        },
+        pages,
+      };
+    });
+  }
+
+  listBookChapters(): BookChapterSource[] {
+    return this.buildSmoothedBookChapters().map((entry) => entry.info);
+  }
+
+  getCompileSources(): CompileSourcesPayload {
+    const topics = this.listTopics();
+    const topicNameMap = new Map(topics.map((t) => [t.id, t.shortName]));
+
+    const bookChapters = this.listBookChapters();
+
+    const builtinCards: BuiltinCardSource[] = BUILTIN_SUBTOPIC_CARDS.map((card) => ({
+      id: card.id,
+      kind: 'builtin-card' as const,
+      title: card.title,
+      category: card.category,
+      topicId: card.topicId,
+      topicName: topicNameMap.get(card.topicId) || card.topicId,
+      charCount: card.title.length + card.content.length,
+      sourceLabel: card.sourceLabel,
+    }));
+
+    const builtinCardGroups = BUILTIN_TOPICS.map((t) => ({
+      topicId: t.id,
+      topicName: t.shortName,
+      cards: builtinCards.filter((c) => c.topicId === t.id),
+    })).filter((g) => g.cards.length > 0);
+
+    const documents: DocumentSource[] = [...this.documents.values()]
+      .sort((a, b) => b.importedAt.localeCompare(a.importedAt))
+      .map((d) => ({
+        id: d.id,
+        kind: 'document' as const,
+        title: d.title,
+        fileName: d.fileName,
+        fileType: d.fileType,
+        topicId: d.topicId,
+        topicName: topicNameMap.get(d.topicId) || d.topicId,
+        charCount: d.charCount,
+        pageCount: d.pageCount,
+        rawChunkCount: d.rawChunks.length,
+        compiledCardCount: d.compiledCards.length,
+      }));
+
+    const syntheses: SynthesisSource[] = [...this.syntheses.values()]
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map((s) => {
+        const items: SynthesisSourceItem[] =
+          s.sourceItems && s.sourceItems.length > 0
+            ? s.sourceItems
+            : s.sourceDocIds.map((id, idx) => ({
+                kind: 'document' as const,
+                id,
+                title: s.sourceDocTitles[idx] || id,
+                kindLabel: compileSourceKindLabel('document'),
+              }));
+        const charCount = s.cards.reduce(
+          (sum, c) => sum + c.title.length + c.content.length + (c.sourceRefs?.length || 0),
+          0,
+        );
+        return {
+          id: s.id,
+          kind: 'synthesis' as const,
+          title: s.title,
+          mode: s.mode,
+          topicId: s.topicId,
+          topicName: topicNameMap.get(s.topicId) || s.topicId,
+          cardCount: s.cards.length,
+          charCount,
+          sourceCount: items.length,
+          sourceItems: items,
+          createdAt: s.createdAt,
+        };
+      });
+
+    return {
+      bookIndexed: Boolean(this.bookIndex && this.bookIndex.chunks.length > 0),
+      bookTitle: CELL_FREE_BOOK_META.title,
+      bookChapters,
+      builtinCards,
+      builtinCardGroups,
+      documents,
+      syntheses,
+      counts: {
+        bookChapters: bookChapters.length,
+        builtinCards: builtinCards.length,
+        documents: documents.length,
+        syntheses: syntheses.length,
+        total:
+          bookChapters.length + builtinCards.length + documents.length + syntheses.length,
+      },
+    };
+  }
+
   getOverview() {
     const topics = this.listTopics();
     const docs = [...this.documents.values()]
@@ -1341,9 +1679,20 @@ export class KnowledgeStore {
         compiledModel: d.compiledModel,
         compiledCards: d.compiledCards,
       }));
-    const syntheses = [...this.syntheses.values()].sort((a, b) =>
-      b.createdAt.localeCompare(a.createdAt),
-    );
+    const syntheses = [...this.syntheses.values()]
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map((s) => ({
+        ...s,
+        sourceItems:
+          s.sourceItems && s.sourceItems.length > 0
+            ? s.sourceItems
+            : s.sourceDocIds.map((id, idx) => ({
+                kind: 'document' as const,
+                id,
+                title: s.sourceDocTitles[idx] || id,
+                kindLabel: compileSourceKindLabel('document'),
+              })),
+      }));
     const builtinBook = {
       meta: CELL_FREE_BOOK_META,
       pdfExists: existsSync(this.builtinPdfPath),
@@ -1365,6 +1714,7 @@ export class KnowledgeStore {
       builtinCards: BUILTIN_SUBTOPIC_CARDS,
       documents: docs,
       syntheses,
+      compileSources: this.getCompileSources(),
       activeJobs: [...jobMap.values()].sort((a, b) => b.startedAt.localeCompare(a.startedAt)),
     };
   }
@@ -1695,15 +2045,21 @@ export class KnowledgeStore {
                 }`,
             )
             .join('\n\n');
+      const sourceAttribution =
+        synthesis.sourceItems && synthesis.sourceItems.length > 0
+          ? synthesis.sourceItems
+              .map((item) => `[${item.kindLabel}] ${item.title}${item.meta ? ` (${item.meta})` : ''}`)
+              .join('、')
+          : synthesis.sourceDocTitles.join('、');
       return {
         sourceId: synthesis.id,
         sourceTitle: synthesis.title,
         layer: 'compiled-synthesis',
         section: targetCard
           ? `${targetCard.category}${targetCard.sourceRefs ? ' · ' + targetCard.sourceRefs : ''}`
-          : `多文献汇总（${synthesis.sourceDocTitles.length} 篇）`,
+          : `多源汇总（${synthesis.sourceDocTitles.length} 项）`,
         fullText: bodyText,
-        attribution: `多文献汇总知识样本（模型：${synthesis.model} · 综合来源：${synthesis.sourceDocTitles.join('、')}）`,
+        attribution: `多文献汇总知识样本（模型：${synthesis.model} · 综合来源：${sourceAttribution}）`,
       };
     }
 
@@ -2034,10 +2390,171 @@ export class KnowledgeStore {
     }
   }
 
+  private normalizeBatchSourceRefs(params: {
+    sources?: CompileSourceRef[];
+    docIds?: string[];
+    documentIds?: string[];
+  }): CompileSourceRef[] {
+    const allowedKinds = new Set<CompileSourceKind>([
+      'document',
+      'book-chapter',
+      'builtin-card',
+      'synthesis',
+    ]);
+    const refs: CompileSourceRef[] = [];
+    const seen = new Set<string>();
+
+    const pushRef = (kind: CompileSourceKind, id: string) => {
+      const cleanId = String(id || '').trim();
+      if (!cleanId) return;
+      const key = `${kind}:${cleanId}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      refs.push({kind, id: cleanId});
+    };
+
+    if (Array.isArray(params.sources)) {
+      for (const raw of params.sources) {
+        if (!raw || typeof raw !== 'object') continue;
+        const kind = String(raw.kind || '').trim() as CompileSourceKind;
+        if (!allowedKinds.has(kind)) {
+          throw Error(`不支持的编译来源类型：${kind || '未知'}。仅支持已入库的专著章节、专题知识卡、已导入文献和已有汇总样本。`);
+        }
+        pushRef(kind, String(raw.id || ''));
+      }
+    }
+
+    const legacyIds = [
+      ...(Array.isArray(params.docIds) ? params.docIds : []),
+      ...(Array.isArray(params.documentIds) ? params.documentIds : []),
+    ];
+    for (const id of legacyIds) {
+      pushRef('document', String(id || ''));
+    }
+
+    return refs;
+  }
+
+  private resolveCompileSource(
+    ref: CompileSourceRef,
+    topicNameMap: Map<string, string>,
+    chapterMap: Map<string, {info: BookChapterSource; pages: BookPageRecord[]}>,
+  ): ResolvedCompileSource {
+    if (ref.kind === 'book-chapter') {
+      if (!this.bookIndex) {
+        throw Error('内置专著尚未建立索引，请先完成 316 页专著索引构建后再勾选专著章节。');
+      }
+      const found = chapterMap.get(ref.id);
+      if (!found) {
+        throw Error(`未找到指定的内置专著章节：${ref.id}`);
+      }
+      return {
+        kind: 'book-chapter',
+        id: found.info.id,
+        kindLabel: compileSourceKindLabel('book-chapter'),
+        title: found.info.title,
+        meta: `${found.info.pageRange} · ${found.info.pageCount} 页`,
+        topicId: 'cell-free-book',
+        topicName: found.info.topicName,
+        charCount: found.info.charCount,
+        pageRange: found.info.pageRange,
+        pageCount: found.info.pageCount,
+        buildExcerpt: (budget) => buildBookChapterExcerpt(found.info, found.pages, budget),
+      };
+    }
+
+    if (ref.kind === 'builtin-card') {
+      const card = BUILTIN_SUBTOPIC_CARDS.find((c) => c.id === ref.id);
+      if (!card) {
+        throw Error(`未找到指定的专题知识卡片：${ref.id}（注：未导入原文的推荐经典文献不可参与编译）。`);
+      }
+      const topicName = topicNameMap.get(card.topicId) || card.topicId;
+      const fullText = `[专题知识卡 · ${topicName} · ${card.category}] ${card.title}\n${card.content}`;
+      return {
+        kind: 'builtin-card',
+        id: card.id,
+        kindLabel: compileSourceKindLabel('builtin-card'),
+        title: card.title,
+        meta: `${topicName} · ${card.category}`,
+        topicId: card.topicId,
+        topicName,
+        charCount: card.title.length + card.content.length,
+        buildExcerpt: (budget) =>
+          fullText.length <= budget ? fullText : fullText.slice(0, budget) + '\n…（后文已截断）',
+      };
+    }
+
+    if (ref.kind === 'synthesis') {
+      const sample = this.syntheses.get(ref.id);
+      if (!sample) {
+        throw Error(`未找到指定的已有汇总知识样本：${ref.id}`);
+      }
+      const topicName = topicNameMap.get(sample.topicId) || sample.topicId;
+      const rawChars = sample.cards.reduce(
+        (sum, c) => sum + c.title.length + c.content.length + (c.sourceRefs?.length || 0),
+        0,
+      );
+      return {
+        kind: 'synthesis',
+        id: sample.id,
+        kindLabel: compileSourceKindLabel('synthesis'),
+        title: sample.title,
+        meta: `${topicName} · ${sample.cards.length} 张对比卡`,
+        topicId: sample.topicId,
+        topicName,
+        charCount: rawChars,
+        buildExcerpt: (budget) => buildSynthesisExcerpt(sample, budget),
+      };
+    }
+
+    // kind === 'document'
+    const doc = this.documents.get(ref.id);
+    if (!doc) {
+      throw Error(`未找到指定的已导入文献：${ref.id}（仅已导入原文的文献可参与编译）。`);
+    }
+    const topicName = topicNameMap.get(doc.topicId) || doc.topicId;
+    return {
+      kind: 'document',
+      id: doc.id,
+      kindLabel: compileSourceKindLabel('document'),
+      title: doc.title,
+      meta: doc.pageCount ? `${doc.fileName} · ${doc.pageCount} 页` : doc.fileName,
+      topicId: doc.topicId,
+      topicName,
+      charCount: doc.charCount,
+      fileName: doc.fileName,
+      pageCount: doc.pageCount,
+      buildExcerpt: (budget) => buildCompileExcerpt(doc, budget),
+    };
+  }
+
+  private resolveCompileSources(refs: CompileSourceRef[]): ResolvedCompileSource[] {
+    const topicNameMap = new Map(this.listTopics().map((t) => [t.id, t.shortName]));
+    const chapters = this.buildSmoothedBookChapters();
+    const chapterMap = new Map(chapters.map((c) => [c.info.id, c]));
+    return refs.map((ref) => this.resolveCompileSource(ref, topicNameMap, chapterMap));
+  }
+
   async estimateBatchCompilation(params: {
-    docIds: string[];
+    sources?: CompileSourceRef[];
+    docIds?: string[];
+    documentIds?: string[];
     mode?: SynthesisMode;
   }): Promise<{
+    sources: Array<{
+      kind: CompileSourceKind;
+      id: string;
+      kindLabel: string;
+      title: string;
+      meta: string;
+      topicId?: string;
+      topicName?: string;
+      charCount: number;
+      excerptChars: number;
+      pageRange?: string;
+      fileName?: string;
+      pageCount?: number;
+    }>;
     docs: Array<{
       docId: string;
       title: string;
@@ -2057,29 +2574,41 @@ export class KnowledgeStore {
     modelMessage: string;
     warningText: string;
   }> {
-    const uniqueIds = [...new Set((params.docIds || []).map(String).filter(Boolean))];
-    if (uniqueIds.length === 0) {
-      throw Error('请先勾选至少 1 篇已导入文献（推荐勾选 2–10 篇进行多文献综合汇总）。');
+    const refs = this.normalizeBatchSourceRefs(params);
+    if (refs.length === 0) {
+      throw Error(
+        '请先勾选至少 1 项知识库来源（可任意混选专著章节、专题知识卡、已导入文献或已有汇总样本，建议 2 项以上）。',
+      );
     }
-    if (uniqueIds.length > 12) {
-      throw Error('单次多文献汇总最多支持同时选择 12 篇文献，请分批汇总。');
+    if (refs.length > 16) {
+      throw Error('单次汇总编译最多支持同时选择 16 项知识库来源，请分批汇总。');
     }
     const mode: SynthesisMode = params.mode || 'comparative-synthesis';
-    const docs = uniqueIds.map((id) => this.getDocument(id));
-    const built = buildMultiDocExcerpt(docs);
+    const resolved = this.resolveCompileSources(refs);
+    const built = buildMultiSourceExcerpt(resolved);
 
-    const estimatedInputTokens = estimateTokenCount(built.combinedText) + 650;
-    const estimatedOutputTokens = Math.min(3600, 900 + docs.length * 320);
+    const estimatedInputTokens = estimateTokenCount(built.combinedText) + 680;
+    const estimatedOutputTokens = Math.min(3800, 900 + resolved.length * 280);
     const estimatedTotalTokens = estimatedInputTokens + estimatedOutputTokens;
 
     const modelState = this.modelRunner
       ? await this.modelRunner.isReady()
       : {ready: false, label: '未配置', message: '未初始化模型服务'};
 
+    const perDocCompat = built.perSource.map((s) => ({
+      docId: s.id,
+      title: s.title,
+      fileName: s.fileName || s.meta || s.kindLabel,
+      charCount: s.charCount,
+      excerptChars: s.excerptChars,
+      pageCount: s.pageCount,
+    }));
+
     return {
-      docs: built.perDoc,
+      sources: built.perSource,
+      docs: perDocCompat,
       mode,
-      totalRawChars: docs.reduce((sum, d) => sum + d.charCount, 0),
+      totalRawChars: resolved.reduce((sum, s) => sum + s.charCount, 0),
       totalInputChars: built.combinedText.length,
       estimatedInputTokens,
       estimatedOutputTokens,
@@ -2087,12 +2616,27 @@ export class KnowledgeStore {
       modelReady: modelState.ready,
       modelLabel: modelState.label,
       modelMessage: modelState.message,
-      warningText: `该操作将调用当前已配置的模型综合编译 ${docs.length} 篇文献并消耗 Token（预估输入约 ${estimatedInputTokens.toLocaleString()} Tokens，输出约 ${estimatedOutputTokens.toLocaleString()} Tokens，合计约 ${estimatedTotalTokens.toLocaleString()} Tokens）。`,
+      warningText: `该操作将调用当前已配置的模型综合编译 ${resolved.length} 项知识库来源并消耗 Token（预估输入约 ${estimatedInputTokens.toLocaleString()} Tokens，输出约 ${estimatedOutputTokens.toLocaleString()} Tokens，合计约 ${estimatedTotalTokens.toLocaleString()} Tokens）。`,
     };
   }
 
+  async startBatchSynthesisCompilation(params: {
+    sources?: CompileSourceRef[];
+    docIds?: string[];
+    documentIds?: string[];
+    targetTopicId?: string;
+    newTopicName?: string;
+    sampleTitle?: string;
+    mode?: SynthesisMode;
+    confirm: boolean;
+  }): Promise<CompileJob> {
+    return this.startBatchCompilation(params);
+  }
+
   async startBatchCompilation(params: {
-    docIds: string[];
+    sources?: CompileSourceRef[];
+    docIds?: string[];
+    documentIds?: string[];
     targetTopicId?: string;
     newTopicName?: string;
     sampleTitle?: string;
@@ -2100,16 +2644,16 @@ export class KnowledgeStore {
     confirm: boolean;
   }): Promise<CompileJob> {
     if (params?.confirm !== true) {
-      throw Error('多文献汇总编译将调用模型并消耗 Token，必须由用户显式确认后才能启动。');
+      throw Error('多源汇总编译将调用模型并消耗 Token，必须由用户显式确认后才能启动。');
     }
-    const uniqueIds = [...new Set((params.docIds || []).map(String).filter(Boolean))];
-    if (uniqueIds.length === 0) {
-      throw Error('请至少勾选 1 篇已导入文献进行汇总编译。');
+    const refs = this.normalizeBatchSourceRefs(params);
+    if (refs.length === 0) {
+      throw Error('请至少勾选 1 项知识库来源进行汇总编译。');
     }
-    if (uniqueIds.length > 12) {
-      throw Error('单次多文献汇总最多支持同时选择 12 篇文献。');
+    if (refs.length > 16) {
+      throw Error('单次汇总编译最多支持同时选择 16 项知识库来源。');
     }
-    const docs = uniqueIds.map((id) => this.getDocument(id));
+    const resolved = this.resolveCompileSources(refs);
 
     if (!this.modelRunner) {
       const err: any = Error('模型服务未初始化，请先前往「设置 -> 模型与 API」完成配置。');
@@ -2119,7 +2663,7 @@ export class KnowledgeStore {
     const ready = await this.modelRunner.isReady();
     if (!ready.ready) {
       const err: any = Error(
-        `当前尚未配置或登录模型，无法执行多文献汇总编译（${ready.message}）。请前往「设置 -> 模型与 API」完成配置。`,
+        `当前尚未配置或登录模型，无法执行汇总编译（${ready.message}）。请前往「设置 -> 模型与 API」完成配置。`,
       );
       err.code = 'MODEL_NOT_CONFIGURED';
       throw err;
@@ -2129,22 +2673,22 @@ export class KnowledgeStore {
     if (params.newTopicName && params.newTopicName.trim()) {
       const created = this.createTopic({
         name: params.newTopicName.trim(),
-        description: `由 ${docs.length} 篇文献汇总编译生成的知识库专题`,
+        description: `由 ${resolved.length} 项知识库来源汇总编译生成的专题`,
       });
       targetTopicId = created.id;
     }
     const validTopics = new Set(this.listTopics().map((t) => t.id));
     if (!targetTopicId || !validTopics.has(targetTopicId)) {
-      targetTopicId = docs[0].topicId;
+      targetTopicId = resolved[0].topicId || 'cell-free-book';
     }
 
     const mode: SynthesisMode = params.mode || 'comparative-synthesis';
     const sampleTitle =
       String(params.sampleTitle || '').trim().slice(0, 120) ||
-      `多文献汇总知识样本（${docs.length} 篇）`;
-    const built = buildMultiDocExcerpt(docs);
-    const estimatedInputTokens = estimateTokenCount(built.combinedText) + 650;
-    const estimatedOutputTokens = Math.min(3600, 900 + docs.length * 320);
+      `多源综合知识样本（${resolved.length} 项来源）`;
+    const built = buildMultiSourceExcerpt(resolved);
+    const estimatedInputTokens = estimateTokenCount(built.combinedText) + 680;
+    const estimatedOutputTokens = Math.min(3800, 900 + resolved.length * 280);
     const estimatedTotalTokens = estimatedInputTokens + estimatedOutputTokens;
 
     const jobId = 'batch-compile-' + randomUUID().slice(0, 10);
@@ -2152,13 +2696,15 @@ export class KnowledgeStore {
     const job: CompileJob = {
       id: jobId,
       kind: 'batch',
-      docId: uniqueIds.join(','),
-      docIds: uniqueIds,
+      docId: refs.map((r) => r.id).join(','),
+      docIds: refs.map((r) => r.id),
+      sources: refs,
+      sourceCount: refs.length,
       docTitle: sampleTitle,
       targetTopicId,
       status: 'running',
       progress: 12,
-      stage: `正在整理 ${docs.length} 篇文献的原文分块与页码溯源…`,
+      stage: `正在整理 ${resolved.length} 项知识库来源的正文与页码/专题溯源…`,
       estimatedChars: built.combinedText.length,
       estimatedTokens: estimatedTotalTokens,
       cardsCreated: 0,
@@ -2169,7 +2715,7 @@ export class KnowledgeStore {
 
     void this.runBatchCompileJob(
       job,
-      docs,
+      resolved,
       targetTopicId,
       sampleTitle,
       mode,
@@ -2183,7 +2729,7 @@ export class KnowledgeStore {
 
   private async runBatchCompileJob(
     job: CompileJob,
-    docs: ImportedDocument[],
+    resolved: ResolvedCompileSource[],
     targetTopicId: string,
     sampleTitle: string,
     mode: SynthesisMode,
@@ -2193,32 +2739,40 @@ export class KnowledgeStore {
     signal: AbortSignal,
   ) {
     try {
-      if (signal.aborted) throw Error('已取消多文献汇总编译任务。');
+      if (signal.aborted) throw Error('已取消汇总编译任务。');
       job.progress = 35;
-      job.stage = `正在调用模型（${modelLabel}）综合对比 ${docs.length} 篇文献并提炼汇总样本…`;
+      job.stage = `正在调用模型（${modelLabel}）综合对比 ${resolved.length} 项知识库来源并提炼汇总样本…`;
       this.persistCompileJob({...job});
 
       const modeGuide =
         mode === 'method-benchmark'
-          ? '重点横向对比各文献的优化建模、求解算法（如 WMMSE/FP/SCA/MM/SDR/AO/PDD）、复杂度与仿真基线。'
+          ? '重点横向对比各来源的优化建模、求解算法（如 WMMSE/FP/SCA/MM/SDR/AO/PDD）、复杂度与仿真基线。'
           : mode === 'survey-brief'
-            ? '重点梳理各文献的研究脉络、共性结论、方法演进路线与尚未解决的开放研究空白。'
+            ? '重点梳理各来源的研究脉络、共性结论、方法演进路线与尚未解决的开放研究空白。'
             : '重点围绕「系统模型对比」「信道与CSI假设对比」「优化方法与算法对比」「关键公式与符号对照」「核心结论与研究空白」五个维度进行横向综合对比。';
 
       const systemPrompt = [
-        '你是通信与信号处理领域的多文献知识库综合编译专家。',
-        '请严格仅依据提供的多篇文献原文摘录，生成高质量的多文献联合汇总知识样本卡片。',
+        '你是通信与信号处理领域的多源知识库综合编译专家。',
+        '请严格仅依据提供的知识库来源原文/知识卡摘录（可能包含专著章节、专题领域知识卡、已导入论文或已有汇总样本），生成高质量的联合汇总知识样本卡片。',
         modeGuide,
-        '【强制溯源规则】每条结论都必须明确标注对应的来源文献名称与页码/行号（例如：《论文A》p. 2；《论文B》L12-30），绝不编造任何原文未出现的公式、参数、数值或文献。',
+        '【强制溯源规则】每条综合结论都必须准确注明对应的来源类型与出处：',
+        '- 专著章节：注明章节标题与页码（例如：《Cell-Free 专著》Section 4, p. 108）；',
+        '- 专题知识卡：注明专题与知识卡标题（例如：[SWIPT 专题卡] 非线性射频整流能量收集模型）；',
+        '- 导入论文：注明论文名称与页码/行号（例如：《论文A》p. 2 或 L12-30）；',
+        '- 已有汇总样本：注明原汇总样本名称。',
+        '严禁编造任何原文未出现的公式、参数、数值、页码或未入库文献。',
         '必须只输出一个合法 JSON 数组（不要输出额外寒暄），每个元素格式为：',
-        '[{"category":"系统模型对比|信道与CSI假设对比|优化方法与算法对比|关键公式与符号对照|核心结论与研究空白","title":"卡片标题","content":"详实准确的横向对比与综合结论（中文，保留英文术语和数学符号，并内嵌每条结论的来源文献与页码）","sourceRefs":"如 论文A (p. 1-2); 论文B (L1-24)"}]',
+        '[{"category":"系统模型对比|信道与CSI假设对比|优化方法与算法对比|关键公式与符号对照|核心结论与研究空白","title":"卡片标题","content":"详实准确的横向对比与综合结论（中文，保留英文术语和数学符号，并内嵌每条结论的准确来源出处）","sourceRefs":"如 Section 4: Channel Estimation (p. 106–135); [SWIPT 专题卡] 非线性整流模型"}]',
         '请生成 4–6 张结构清晰、信息密度高的综合对比卡片。',
       ].join('\n');
 
-      const docIndexList = docs
-        .map((d, i) => `${i + 1}. 《${d.title}》（文件：${d.fileName}，${d.charCount} 字）`)
+      const sourceIndexList = resolved
+        .map(
+          (s, i) =>
+            `${i + 1}. [${s.kindLabel}] 《${s.title}》（${s.meta}，原始约 ${s.charCount} 字）`,
+        )
         .join('\n');
-      const userPrompt = `汇总样本名称：${sampleTitle}\n参与汇总的 ${docs.length} 篇文献清单：\n${docIndexList}\n\n以下是各篇文献带页码/行号标注的原文摘录：\n${combinedText}`;
+      const userPrompt = `汇总样本名称：${sampleTitle}\n参与汇总的 ${resolved.length} 项知识库来源清单：\n${sourceIndexList}\n\n以下是各来源带页码/专题标注的正文摘录：\n${combinedText}`;
 
       const rawOutput = await this.modelRunner!.generate({
         systemPrompt,
@@ -2226,27 +2780,38 @@ export class KnowledgeStore {
         signal,
       });
 
-      if (signal.aborted) throw Error('已取消多文献汇总编译任务。');
+      if (signal.aborted) throw Error('已取消汇总编译任务。');
       job.progress = 85;
-      job.stage = '正在解析多文献汇总卡片并写入 SQLite FTS5 全文索引…';
+      job.stage = '正在解析汇总知识卡片并写入 SQLite FTS5 全文索引…';
       this.persistCompileJob({...job});
 
       const cards = parseSynthesisCards(
         rawOutput,
         sampleTitle,
-        docs.map((d) => d.title),
+        resolved.map((s) => `[${s.kindLabel}] ${s.title}`),
       );
       if (cards.length === 0) {
-        throw Error('模型未返回可解析的多文献汇总知识卡片内容。');
+        throw Error('模型未返回可解析的汇总知识卡片内容。');
       }
+
+      const sourceItems: SynthesisSourceItem[] = resolved.map((s) => ({
+        kind: s.kind,
+        id: s.id,
+        title: s.title,
+        kindLabel: s.kindLabel,
+        meta: s.meta,
+        topicId: s.topicId,
+        topicName: s.topicName,
+      }));
 
       const sample: SynthesisSample = {
         id: 'synth-' + randomUUID().slice(0, 10),
         topicId: targetTopicId,
         title: sampleTitle,
         mode,
-        sourceDocIds: docs.map((d) => d.id),
-        sourceDocTitles: docs.map((d) => d.title),
+        sourceDocIds: resolved.map((s) => s.id),
+        sourceDocTitles: resolved.map((s) => s.title),
+        sourceItems,
         cards,
         createdAt: new Date().toISOString(),
         model: modelLabel,
@@ -2265,19 +2830,19 @@ export class KnowledgeStore {
       job.cardsCreated = cards.length;
       job.progress = 100;
       job.status = 'completed';
-      job.stage = `多文献汇总编译完成：已综合 ${docs.length} 篇文献生成 ${cards.length} 张汇总知识卡片并写入全文索引。`;
+      job.stage = `汇总编译完成：已综合 ${resolved.length} 项知识库来源生成 ${cards.length} 张汇总知识卡片并写入全文索引。`;
       job.completedAt = new Date().toISOString();
       this.persistCompileJob({...job});
     } catch (e) {
       if (signal.aborted || (e as Error).name === 'AbortError') {
         job.status = 'canceled';
-        job.stage = '用户已取消多文献汇总编译任务，未修改原有知识库内容。';
+        job.stage = '用户已取消汇总编译任务，未修改原有知识库内容。';
         job.completedAt = new Date().toISOString();
         this.persistCompileJob({...job});
       } else {
         job.status = 'failed';
-        job.error = (e as Error).message || '多文献汇总编译失败';
-        job.stage = `多文献汇总编译失败：${job.error}`;
+        job.error = (e as Error).message || '汇总编译失败';
+        job.stage = `汇总编译失败：${job.error}`;
         job.completedAt = new Date().toISOString();
         this.persistCompileJob({...job});
       }
@@ -2357,49 +2922,229 @@ export class KnowledgeStore {
   }
 }
 
-function buildMultiDocExcerpt(
-  docs: ImportedDocument[],
-  totalBudget = 24000,
+type ResolvedCompileSource = {
+  kind: CompileSourceKind;
+  id: string;
+  kindLabel: string;
+  title: string;
+  meta: string;
+  topicId?: string;
+  topicName?: string;
+  charCount: number;
+  pageRange?: string;
+  fileName?: string;
+  pageCount?: number;
+  buildExcerpt: (budget: number) => string;
+};
+
+export function compileSourceKindLabel(kind: CompileSourceKind): string {
+  switch (kind) {
+    case 'book-chapter':
+      return '专著章节';
+    case 'builtin-card':
+      return '专题卡';
+    case 'synthesis':
+      return '汇总样本';
+    case 'document':
+    default:
+      return '导入论文';
+  }
+}
+
+function getMonographChapterRank(chapter: string): number {
+  if (chapter === 'Front Matter') return 0;
+  const secMatch = /^Section\s+(\d+)\b/i.exec(chapter);
+  if (secMatch) return Number(secMatch[1]);
+  if (chapter === 'Acknowledgements') return 80;
+  if (chapter === 'Appendices') return 90;
+  if (/^Appendix\s+A\b/i.test(chapter)) return 91;
+  if (/^Appendix\s+B\b/i.test(chapter)) return 92;
+  if (/^Appendix\s+C\b/i.test(chapter)) return 93;
+  if (chapter === 'References') return 100;
+  return -1;
+}
+
+function buildBookChapterId(title: string): string {
+  const secMatch = /^Section\s+(\d+)\b/i.exec(title);
+  if (secMatch) return `book-ch-sec-${secMatch[1]}`;
+  const appMatch = /^Appendix\s+([A-Z])\b/i.exec(title);
+  if (appMatch) return `book-ch-app-${appMatch[1].toLowerCase()}`;
+  if (/^Appendices$/i.test(title)) return 'book-ch-appendices';
+  const slug = title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 36);
+  return `book-ch-${slug || 'chapter'}`;
+}
+
+function buildBookChapterExcerpt(
+  chapter: BookChapterSource,
+  pages: BookPageRecord[],
+  maxChars: number,
+): string {
+  const nonEmpty = pages.filter((p) => p.text.trim().length > 0);
+  if (nonEmpty.length === 0) return '';
+
+  const formatPageHeader = (p: BookPageRecord) => {
+    const pLoc =
+      p.printedPage !== undefined
+        ? `[p. ${p.pdfPage} (原书 ${p.printedPage})]`
+        : `[p. ${p.pdfPage}]`;
+    return `${pLoc} ${p.section || chapter.title}`;
+  };
+
+  // If the entire chapter fits inside maxChars, include every page verbatim
+  const fullRendered = nonEmpty.map((p) => `${formatPageHeader(p)}\n${p.text.trim()}`);
+  const fullJoined = fullRendered.join('\n\n');
+  if (fullJoined.length <= maxChars) {
+    return fullJoined;
+  }
+
+  // Otherwise evenly sample representative pages across the chapter (always keeping first and last page)
+  // so both theoretical setup and chapter summary/results are captured without blowing up context.
+  const targetPages = Math.max(
+    1,
+    Math.min(nonEmpty.length, Math.max(3, Math.floor(maxChars / 950))),
+  );
+  const pickedIndices = new Set<number>();
+  pickedIndices.add(0);
+  pickedIndices.add(nonEmpty.length - 1);
+  if (targetPages > 2) {
+    for (let k = 1; k < targetPages - 1; k++) {
+      const idx = Math.round((k * (nonEmpty.length - 1)) / (targetPages - 1));
+      pickedIndices.add(idx);
+    }
+  }
+  const ordered = [...pickedIndices].sort((a, b) => a - b);
+  const perPageBudget = Math.max(350, Math.floor((maxChars - ordered.length * 40) / ordered.length));
+
+  const parts: string[] = [];
+  let used = 0;
+  for (const idx of ordered) {
+    const p = nonEmpty[idx];
+    const header = formatPageHeader(p);
+    const body = p.text.trim();
+    const allowance = Math.min(perPageBudget, Math.max(0, maxChars - used - header.length - 20));
+    if (allowance < 120) break;
+    const clipped =
+      body.length <= allowance ? body : body.slice(0, allowance).trimEnd() + '…（本页截断）';
+    const piece = `${header}\n${clipped}`;
+    parts.push(piece);
+    used += piece.length + 2;
+  }
+  return parts.join('\n\n');
+}
+
+function buildSynthesisExcerpt(sample: SynthesisSample, maxChars: number): string {
+  const parts: string[] = [];
+  let total = 0;
+  for (const card of sample.cards) {
+    const piece = `[已有汇总样本 · ${sample.title} · ${card.category}] ${card.title}\n${card.content}${
+      card.sourceRefs ? `\n（原溯源：${card.sourceRefs}）` : ''
+    }`;
+    if (total + piece.length > maxChars) {
+      const remaining = maxChars - total;
+      if (remaining > 160) {
+        parts.push(piece.slice(0, remaining) + '\n…（后文已截断）');
+      }
+      break;
+    }
+    parts.push(piece);
+    total += piece.length + 2;
+  }
+  return parts.join('\n\n');
+}
+
+function buildMultiSourceExcerpt(
+  sources: ResolvedCompileSource[],
+  totalBudget = 26000,
+  perSourceCap = 12000,
 ): {
   combinedText: string;
-  perDoc: Array<{
-    docId: string;
+  perSource: Array<{
+    kind: CompileSourceKind;
+    id: string;
+    kindLabel: string;
     title: string;
-    fileName: string;
+    meta: string;
+    topicId?: string;
+    topicName?: string;
     charCount: number;
     excerptChars: number;
+    pageRange?: string;
+    fileName?: string;
     pageCount?: number;
   }>;
 } {
-  const perDocBudget = Math.max(2000, Math.min(8000, Math.floor(totalBudget / Math.max(1, docs.length))));
+  // Water-filling budget allocation: short cards use their full length and free up budget for longer chapters/papers,
+  // while capping any single source at perSourceCap so one huge chapter never crowds out other sources.
+  const budgets = new Array<number>(sources.length).fill(0);
+  const fullLengths = sources.map((s) => Math.min(perSourceCap, Math.max(200, s.charCount + 220)));
+  let remaining = totalBudget;
+  const unresolved = new Set<number>(sources.map((_, idx) => idx));
+
+  while (unresolved.size > 0 && remaining > 0) {
+    const share = Math.max(600, Math.floor(remaining / unresolved.size));
+    let settledAny = false;
+    for (const idx of [...unresolved]) {
+      if (fullLengths[idx] <= share) {
+        budgets[idx] = fullLengths[idx];
+        remaining -= fullLengths[idx];
+        unresolved.delete(idx);
+        settledAny = true;
+      }
+    }
+    if (!settledAny) {
+      const finalShare = Math.min(perSourceCap, Math.max(800, Math.floor(remaining / unresolved.size)));
+      for (const idx of unresolved) {
+        budgets[idx] = finalShare;
+      }
+      break;
+    }
+  }
+
   const sections: string[] = [];
-  const perDoc: Array<{
-    docId: string;
+  const perSource: Array<{
+    kind: CompileSourceKind;
+    id: string;
+    kindLabel: string;
     title: string;
-    fileName: string;
+    meta: string;
+    topicId?: string;
+    topicName?: string;
     charCount: number;
     excerptChars: number;
+    pageRange?: string;
+    fileName?: string;
     pageCount?: number;
   }> = [];
 
-  for (let i = 0; i < docs.length; i++) {
-    const doc = docs[i];
-    const excerpt = buildCompileExcerpt(doc, perDocBudget);
-    perDoc.push({
-      docId: doc.id,
-      title: doc.title,
-      fileName: doc.fileName,
-      charCount: doc.charCount,
+  for (let i = 0; i < sources.length; i++) {
+    const s = sources[i];
+    const excerpt = s.buildExcerpt(Math.min(perSourceCap, Math.max(600, budgets[i])));
+    perSource.push({
+      kind: s.kind,
+      id: s.id,
+      kindLabel: s.kindLabel,
+      title: s.title,
+      meta: s.meta,
+      topicId: s.topicId,
+      topicName: s.topicName,
+      charCount: s.charCount,
       excerptChars: excerpt.length,
-      pageCount: doc.pageCount,
+      pageRange: s.pageRange,
+      fileName: s.fileName,
+      pageCount: s.pageCount,
     });
     sections.push(
-      `=== 文献 ${i + 1}: 《${doc.title}》（文件：${doc.fileName}） ===\n${excerpt}`,
+      `=== 来源 ${i + 1} [${s.kindLabel}]: 《${s.title}》（${s.meta}） ===\n${excerpt}`,
     );
   }
+
   return {
     combinedText: sections.join('\n\n'),
-    perDoc,
+    perSource,
   };
 }
 

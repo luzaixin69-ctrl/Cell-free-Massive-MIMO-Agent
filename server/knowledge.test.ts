@@ -553,3 +553,271 @@ test('multi-document batch synthesis compilation: token estimate, new topic crea
     tmp.cleanup();
   }
 });
+
+test('compiles existing library sources (real monograph chapter + builtin topic cards + iterative synthesis) with strict unimported-source guard and SQLite migration', async () => {
+  const sharedBuiltinDir = resolve(import.meta.dirname, '../data/knowledge/builtin');
+  assert.ok(
+    existsSync(join(sharedBuiltinDir, 'cell-free-book.pdf')),
+    'Expected data/knowledge/builtin/cell-free-book.pdf to exist locally',
+  );
+
+  const tmp = tempDir('kb-existing-sources-');
+  const settings = new ModelSettingsStore(tmp.dir, () => undefined);
+  const runner = createKnowledgeModelRunner(settings);
+  const store = new KnowledgeStore(tmp.dir, runner, sharedBuiltinDir);
+
+  let capturedPrompt = '';
+  const mockServer = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk;
+    });
+    req.on('end', () => {
+      try {
+        const parsed = JSON.parse(body);
+        capturedPrompt = (parsed.messages || []).map((m: any) => String(m.content || '')).join('\n');
+      } catch {
+        capturedPrompt = body;
+      }
+      const cards = [
+        {
+          category: '系统模型对比',
+          title: '专著信道估计理论与 SWIPT 非线性整流耦合分析',
+          content:
+            'Cell-Free 专著 Section 4 建立了 MMSE 信道估计与导频污染误差协方差，结合 SWIPT 专题知识卡中的非线性射频整流模型，可联合分析 CSI 误差对能量收集效率的影响（libmixmarker7731）。',
+          sourceRefs: 'Section 4: Channel Estimation (p. 106–135); [SWIPT 专题卡]',
+        },
+        {
+          category: '核心结论与研究空白',
+          title: '不完美 CSI 下的携能功率分割折中',
+          content:
+            '在导频复用场景下，功率分割比需同时兼顾信道估计方差与整流器饱和门限。',
+          sourceRefs: 'Section 4: Channel Estimation (p. 106–135); [SWIPT 专题卡]',
+        },
+      ];
+      res.writeHead(200, {'Content-Type': 'application/json'});
+      res.end(
+        JSON.stringify({
+          id: 'mock-existing-1',
+          model: 'mock-existing-model',
+          choices: [
+            {
+              index: 0,
+              message: {role: 'assistant', content: JSON.stringify(cards)},
+              finish_reason: 'stop',
+            },
+          ],
+        }),
+      );
+    });
+  });
+
+  await new Promise<void>((res) => mockServer.listen(0, '127.0.0.1', () => res()));
+  const mockPort = (mockServer.address() as AddressInfo).port;
+
+  try {
+    // 1. Index real 316-page monograph & verify chapter extraction + compile-sources catalog
+    await store.bootstrapBuiltinBook();
+    const sourcesCatalog = store.getCompileSources();
+    assert.equal(sourcesCatalog.bookIndexed, true);
+    assert.ok(
+      sourcesCatalog.bookChapters.length >= 7,
+      `Expected >=7 monograph chapters, got ${sourcesCatalog.bookChapters.length}`,
+    );
+    const ch4 = sourcesCatalog.bookChapters.find((c) => c.title.includes('Section 4'));
+    assert.ok(ch4, 'Expected Section 4: Channel Estimation chapter');
+    assert.ok(ch4.startPage >= 100 && ch4.endPage <= 145, `Unexpected Section 4 range: ${ch4.pageRange}`);
+    assert.ok(ch4.chunkCount >= 10);
+    assert.ok(ch4.charCount >= 10000);
+    assert.equal(sourcesCatalog.builtinCards.length, 29);
+
+    const swiptCards = sourcesCatalog.builtinCards.filter((c) => c.topicId === 'swipt');
+    assert.ok(swiptCards.length >= 2);
+
+    // 2. Strictly reject unimported recommended classic papers!
+    await assert.rejects(
+      () =>
+        store.estimateBatchCompilation({
+          sources: [{kind: 'document', id: 'rec-swipt-1'}],
+        }),
+      /未找到指定的已导入文献/,
+    );
+    await assert.rejects(
+      () =>
+        store.estimateBatchCompilation({
+          sources: [{kind: 'builtin-card', id: 'rec-swipt-1'}],
+        }),
+      /推荐经典文献不可参与编译/,
+    );
+
+    // 3. Estimate pure existing-library mix (ZERO imported local PDFs): Section 4 + 2 SWIPT guide cards
+    const mixedRefs = [
+      {kind: 'book-chapter' as const, id: ch4.id},
+      {kind: 'builtin-card' as const, id: swiptCards[0].id},
+      {kind: 'builtin-card' as const, id: swiptCards[1].id},
+    ];
+    const est = await store.estimateBatchCompilation({sources: mixedRefs});
+    assert.equal(est.sources.length, 3);
+    assert.equal(est.sources[0].kindLabel, '专著章节');
+    assert.equal(est.sources[1].kindLabel, '专题卡');
+    assert.ok(est.sources[0].excerptChars > 1000 && est.sources[0].excerptChars <= 12500);
+    assert.ok(est.estimatedInputTokens > 0);
+    assert.equal(est.estimatedTotalTokens, est.estimatedInputTokens + est.estimatedOutputTokens);
+    assert.equal(est.modelReady, false);
+
+    // 4. Configure local Mock LLM & run startBatchSynthesisCompilation
+    settings.update({
+      mode: 'openai-compatible',
+      presetId: 'custom',
+      baseUrl: `http://127.0.0.1:${mockPort}/v1`,
+      model: 'mock-existing-model',
+      apiKey: 'sk-local-mock-test-only',
+    });
+
+    const job = await store.startBatchSynthesisCompilation({
+      sources: mixedRefs,
+      newTopicName: '专著+SWIPT 联合知识库',
+      sampleTitle: '信道估计与非线性 SWIPT 综合样本',
+      mode: 'comparative-synthesis',
+      confirm: true,
+    });
+    assert.equal(job.kind, 'batch');
+    assert.equal(job.sourceCount, 3);
+
+    let latest = job;
+    for (let i = 0; i < 40 && latest.status === 'running'; i++) {
+      await new Promise((r) => setTimeout(r, 40));
+      latest = store.getCompileJob(job.id);
+    }
+    assert.equal(latest.status, 'completed', JSON.stringify(latest));
+    assert.ok(latest.synthesisId);
+    assert.ok(capturedPrompt.includes('Section 4: Channel Estimation'));
+    assert.ok(capturedPrompt.includes('[p. '), 'Prompt must include real monograph page citations');
+    assert.ok(capturedPrompt.includes(swiptCards[0].title));
+
+    // 5. Verify saved synthesis has multi-type sourceItems, FTS5 hit, and provenance in getContext
+    const ov = store.getOverview();
+    assert.equal(ov.syntheses.length, 1);
+    const createdSample = ov.syntheses[0];
+    assert.equal(createdSample.sourceItems?.length, 3);
+    assert.equal(createdSample.sourceItems?.[0].kind, 'book-chapter');
+    assert.equal(createdSample.sourceItems?.[0].kindLabel, '专著章节');
+    assert.equal(createdSample.sourceItems?.[1].kind, 'builtin-card');
+    assert.equal(createdSample.sourceItems?.[1].kindLabel, '专题卡');
+
+    const hitRes = store.search({query: 'libmixmarker7731', topicIds: [latest.targetTopicId!]});
+    assert.equal(hitRes.hits.length, 1);
+    assert.equal(hitRes.hits[0].layer, 'compiled-synthesis');
+    const ctx = store.getContext({
+      sourceId: hitRes.hits[0].sourceId,
+      chunkId: hitRes.hits[0].chunkId,
+    });
+    assert.ok(ctx.attribution?.includes('[专著章节]'));
+    assert.ok(ctx.attribution?.includes('[专题卡]'));
+
+    // 6. Verify secondary iterative synthesis (using existing synthesis + another builtin card)
+    const isacCard = sourcesCatalog.builtinCards.find((c) => c.topicId === 'isac')!;
+    const iterJob = await store.startBatchSynthesisCompilation({
+      sources: [
+        {kind: 'synthesis', id: createdSample.id},
+        {kind: 'builtin-card', id: isacCard.id},
+      ],
+      targetTopicId: latest.targetTopicId,
+      sampleTitle: '二次迭代综合样本',
+      confirm: true,
+    });
+    let iterLatest = iterJob;
+    for (let i = 0; i < 40 && iterLatest.status === 'running'; i++) {
+      await new Promise((r) => setTimeout(r, 40));
+      iterLatest = store.getCompileJob(iterJob.id);
+    }
+    assert.equal(iterLatest.status, 'completed', JSON.stringify(iterLatest));
+    const ovIter = store.getOverview();
+    const iterSample = ovIter.syntheses.find((s) => s.id === iterLatest.synthesisId)!;
+    assert.ok(iterSample.sourceItems?.some((x) => x.kind === 'synthesis' && x.kindLabel === '汇总样本'));
+
+    // 7. Verify backwards-compatible documentIds field
+    const importedDoc = await store.importDocument({
+      fileName: 'legacy-compat.md',
+      buffer: Buffer.from('# Legacy Compat\nBackward compatibility test content.\n', 'utf8'),
+      topicId: 'ma',
+    });
+    const compatEst = await store.estimateBatchCompilation({documentIds: [importedDoc.id]});
+    assert.equal(compatEst.sources.length, 1);
+    assert.equal(compatEst.sources[0].kind, 'document');
+    assert.equal(compatEst.docs.length, 1);
+    assert.equal(compatEst.docs[0].docId, importedDoc.id);
+  } finally {
+    store.close();
+    await new Promise<void>((res) => mockServer.close(() => res()));
+    tmp.cleanup();
+  }
+});
+
+test('smoothly migrates legacy SQLite knowledge_syntheses table without source_items_json column', async () => {
+  const tmp = tempDir('kb-migrate-');
+  const {createRequire} = await import('node:module');
+  const req = createRequire(import.meta.url);
+  const {DatabaseSync} = req('node:sqlite');
+  const dbPath = join(tmp.dir, 'research-workbench.db');
+
+  // Seed a legacy DB lacking source_items_json on knowledge_syntheses
+  const legacyDb = new DatabaseSync(dbPath);
+  legacyDb.exec(`
+    CREATE TABLE knowledge_syntheses (
+      id TEXT PRIMARY KEY,
+      topic_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      mode TEXT NOT NULL,
+      source_doc_ids_json TEXT NOT NULL,
+      source_doc_titles_json TEXT NOT NULL,
+      cards_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      model TEXT NOT NULL,
+      total_input_chars INTEGER NOT NULL,
+      estimated_tokens INTEGER NOT NULL
+    );
+  `);
+  legacyDb
+    .prepare(
+      `INSERT INTO knowledge_syntheses (
+        id, topic_id, title, mode, source_doc_ids_json, source_doc_titles_json,
+        cards_json, created_at, model, total_input_chars, estimated_tokens
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      'synth-legacy-1',
+      'swipt',
+      '旧版汇总样本',
+      'comparative-synthesis',
+      JSON.stringify(['doc-old-1']),
+      JSON.stringify(['旧版导入论文']),
+      JSON.stringify([
+        {
+          id: 'scard-old-1',
+          category: '系统模型对比',
+          title: '旧版卡片',
+          content: '旧版持久化内容。',
+        },
+      ]),
+      new Date().toISOString(),
+      'legacy-model',
+      1200,
+      400,
+    );
+  legacyDb.close();
+
+  const store = new KnowledgeStore(tmp.dir);
+  try {
+    const ov = store.getOverview();
+    assert.equal(ov.syntheses.length, 1);
+    assert.equal(ov.syntheses[0].id, 'synth-legacy-1');
+    assert.equal(ov.syntheses[0].sourceItems?.length, 1);
+    assert.equal(ov.syntheses[0].sourceItems?.[0].kind, 'document');
+    assert.equal(ov.syntheses[0].sourceItems?.[0].kindLabel, '导入论文');
+    assert.equal(ov.syntheses[0].sourceItems?.[0].title, '旧版导入论文');
+  } finally {
+    store.close();
+    tmp.cleanup();
+  }
+});

@@ -162,6 +162,7 @@ export class LocalResearchDb {
         mode TEXT NOT NULL,
         source_doc_ids_json TEXT NOT NULL,
         source_doc_titles_json TEXT NOT NULL,
+        source_items_json TEXT,
         cards_json TEXT NOT NULL,
         created_at TEXT NOT NULL,
         model TEXT NOT NULL,
@@ -182,6 +183,16 @@ export class LocalResearchDb {
       }
       if (!colNames.has('category')) {
         db.exec('ALTER TABLE skills ADD COLUMN category TEXT');
+      }
+    } catch {
+      // ignore if already migrated
+    }
+
+    try {
+      const synthCols = db.prepare('PRAGMA table_info(knowledge_syntheses)').all();
+      const synthColNames = new Set(synthCols.map((c: any) => String(c.name)));
+      if (!synthColNames.has('source_items_json')) {
+        db.exec('ALTER TABLE knowledge_syntheses ADD COLUMN source_items_json TEXT');
       }
     } catch {
       // ignore if already migrated
