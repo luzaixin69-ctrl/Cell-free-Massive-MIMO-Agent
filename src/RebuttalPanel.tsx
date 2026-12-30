@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import {copyTextToClipboard} from './MarkdownMessage';
+import ExportDialog from './ExportDialog';
 import {groupByReviewer} from './reviewer-groups';
 import type {RebuttalService} from '../server/rebuttal';
 
@@ -250,6 +251,7 @@ export default function RebuttalPanel({
   const [draftingItemId, setDraftingItemId] = useState<string | null>(null);
 
   // Export preview modal
+  const [fileExport, setFileExport] = useState<{title: string; markdown: string} | null>(null);
   const [exportPreview, setExportPreview] = useState<{
     fileName: string;
     mimeType: string;
@@ -530,6 +532,25 @@ export default function RebuttalPanel({
     }
   };
 
+  /** Hands the round's Markdown to the shared md/docx/pdf exporter. */
+  const openFileExport = async () => {
+    if (!activeRound) return;
+    setError('');
+    try {
+      const res = await ideReq<{fileName: string; mimeType: string; content: string}>(
+        `/rebuttal/rounds/${encodeURIComponent(activeRound.id)}/export?projectId=${encodeURIComponent(
+          projectId,
+        )}&format=md`,
+      );
+      setFileExport({
+        title: `审稿回复 ${activeRound.title || activeRound.id}`,
+        markdown: res.content,
+      });
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+
   const handleExport = async (format: 'tex' | 'md') => {
     if (!projectId || !activeRound) return;
     setError('');
@@ -622,6 +643,15 @@ export default function RebuttalPanel({
               >
                 <FileText size={12} />
                 <span>导出 .md</span>
+              </button>
+              <button
+                type="button"
+                className="rp-mini-btn"
+                onClick={() => void openFileExport()}
+                title="生成 Word (.docx) 或 PDF 文件并下载"
+              >
+                <Download size={12} />
+                <span>生成 Word / PDF</span>
               </button>
             </>
           )}
@@ -1282,6 +1312,15 @@ export default function RebuttalPanel({
           </section>
         </div>
       )}
+
+      <ExportDialog
+        open={Boolean(fileExport)}
+        defaultTitle={fileExport?.title ?? '审稿回复'}
+        markdown={fileExport?.markdown ?? ''}
+        subtitle="由 Cell-free 科研工作台导出 · 审稿回复草稿"
+        onClose={() => setFileExport(null)}
+        onNotify={onNotify}
+      />
     </div>
   );
 }

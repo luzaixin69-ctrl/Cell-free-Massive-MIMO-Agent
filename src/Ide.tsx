@@ -16,10 +16,12 @@ import {
   File,
   FileCheck2,
   FileCode2,
+  FileDown,
   FileText,
   Folder,
   FolderOpen,
   FolderSearch,
+  Globe,
   Image as ImageIcon,
   Layers,
   Loader2,
@@ -68,6 +70,9 @@ import KnowledgePanel, {type KnowledgeOverview} from './KnowledgePanel';
 import SkillsPanel, {type ResearchSkill} from './SkillsPanel';
 import SymbolsPanel, {type ProjectSymbolsReport} from './SymbolsPanel';
 import RebuttalPanel, {type RebuttalRound} from './RebuttalPanel';
+import LiteraturePanel from './LiteraturePanel';
+import ExportDialog from './ExportDialog';
+import SkillLoadStrip, {type SkillLoadReport} from './SkillLoadStrip';
 import SettingsModal, {type SettingsTab} from './SettingsModal';
 import {useModelConnection} from './useModelConnection';
 import {applyUiPreferences, loadUiPreferences, type UiPreferences} from './theme';
@@ -75,7 +80,14 @@ import './ide.css';
 
 const WORKBENCH_NAME = 'Cell-free科研助手';
 
-type DrawerTab = 'editor' | 'acronyms' | 'symbols' | 'rebuttal' | 'knowledge' | 'skills';
+type DrawerTab =
+  | 'editor'
+  | 'acronyms'
+  | 'symbols'
+  | 'rebuttal'
+  | 'knowledge'
+  | 'skills'
+  | 'literature';
 type JumpReturnTab = 'acronyms' | 'symbols' | 'rebuttal';
 
 type Project = {id: string; name: string; root: string};
@@ -171,6 +183,13 @@ export default function Ide() {
   const [sidebarTab, setSidebarTab] = useState<'sessions' | 'files'>('sessions');
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('editor');
+  const [skillLoadReport, setSkillLoadReport] = useState<SkillLoadReport | null>(null);
+  const [skillStripHidden, setSkillStripHidden] = useState(false);
+  const [exportTarget, setExportTarget] = useState<{
+    title: string;
+    markdown: string;
+    subtitle?: string;
+  } | null>(null);
   const [drawerExpanded, setDrawerExpanded] = useState(false);
   const [returnTab, setReturnTab] = useState<JumpReturnTab | null>(null);
   const [terminalOpen, setTerminalOpen] = useState(false);
@@ -561,6 +580,18 @@ export default function Ide() {
       }
       if (event.type === 'workspace-refresh') {
         void refreshFileTree(projectId);
+      }
+      if (event.type === 'skill-context') {
+        setSkillStripHidden(false);
+        setSkillLoadReport({
+          mode: event.mode === 'manual' ? 'manual' : 'auto',
+          l1Tokens: Number(event.l1Tokens) || 0,
+          totalTokens: Number(event.totalTokens) || 0,
+          loaded: Array.isArray(event.loaded) ? event.loaded : [],
+          skipped: Array.isArray(event.skipped) ? event.skipped : [],
+          query: String(event.query || ''),
+          at: String(event.at || ''),
+        });
       }
       if (event.sessionId) {
         if (event.type === 'session-deleted') {
@@ -1575,6 +1606,13 @@ export default function Ide() {
                       onOpenFile={handleConversationOpenFile}
                       onSaveAsNote={openSaveNoteModal}
                       savedTurnIds={savedTurnIds}
+                      onExport={(text) =>
+                        setExportTarget({
+                          title: deriveExportTitle(text),
+                          markdown: text,
+                          subtitle: `由 Cell-free 科研工作台导出 · 项目「${project?.name ?? '未选择'}」`,
+                        })
+                      }
                     />
                   </div>
                 ) : (
@@ -1755,6 +1793,16 @@ export default function Ide() {
               </div>
 
               <div className="task-compose">
+                {skillLoadReport && !skillStripHidden && (
+                  <SkillLoadStrip
+                    report={skillLoadReport}
+                    onDismiss={() => setSkillStripHidden(true)}
+                    onOpenSkills={() => {
+                      setDrawerOpen(true);
+                      setDrawerTab('skills');
+                    }}
+                  />
+                )}
                 <div className="composer-box">
                   <textarea
                     aria-label="Agent 任务"
@@ -1964,6 +2012,19 @@ export default function Ide() {
                           {enabledSkillCount}
                         </em>
                       </button>
+
+                      <button
+                        type="button"
+                        className={
+                          'composer-tool-btn ' +
+                          (drawerOpen && drawerTab === 'literature' ? 'is-active' : '')
+                        }
+                        onClick={() => toggleComposerDrawer('literature')}
+                        title="arXiv / Crossref / Semantic Scholar 文献检索（默认关闭联网，0 Token）"
+                      >
+                        <Globe size={13.5} />
+                        <span>文献检索</span>
+                      </button>
                     </div>
 
                     <div className="composer-right-controls">
@@ -2054,6 +2115,12 @@ export default function Ide() {
                   >
                     Skills
                     {enabledSkillCount > 0 && <em className="tab-count">{enabledSkillCount}</em>}
+                  </button>
+                  <button
+                    className={drawerTab === 'literature' ? 'active' : ''}
+                    onClick={() => setDrawerTab('literature')}
+                  >
+                    文献检索
                   </button>
                 </div>
                 <div className="drawer-win-actions">
@@ -2266,6 +2333,14 @@ export default function Ide() {
                   onOverviewChange={setKnowledgeOverview}
                   onOpenModelSettings={() => openSettings('model')}
                   onNotify={(msg) => setNotice(msg)}
+                />
+              ) : drawerTab === 'literature' ? (
+                <LiteraturePanel
+                  onNotify={(msg) => setNotice(msg)}
+                  onInsertText={(text) => {
+                    setTask(task.trim() ? task + '\n\n' + text : text);
+                    setDrawerTab('editor');
+                  }}
                 />
               ) : (
                 <SkillsPanel
@@ -2635,6 +2710,15 @@ export default function Ide() {
           onClose={() => setSettingsOpen(false)}
         />
       )}
+
+      <ExportDialog
+        open={Boolean(exportTarget)}
+        defaultTitle={exportTarget?.title ?? 'Agent 回复'}
+        markdown={exportTarget?.markdown ?? ''}
+        subtitle={exportTarget?.subtitle}
+        onClose={() => setExportTarget(null)}
+        onNotify={(msg) => setNotice(msg)}
+      />
     </div>
   );
 }
@@ -2846,15 +2930,31 @@ function ToolStepRow({
   );
 }
 
+/** First markdown heading, else first non-empty line, as the default export title. */
+export function deriveExportTitle(text: string): string {
+  const lines = String(text || '').split(/\r?\n/);
+  for (const line of lines) {
+    const heading = /^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$/.exec(line);
+    if (heading) return heading[1].trim().slice(0, 60);
+  }
+  for (const line of lines) {
+    const clean = line.replace(/^[>\-*+\s]+/, '').trim();
+    if (clean) return clean.slice(0, 60);
+  }
+  return 'Agent 回复';
+}
+
 const AssistantTurnRow = React.memo(function AssistantTurnRow({
   turn,
   onOpenFile,
   onSaveAsNote,
+  onExport,
   isSaved = false,
 }: {
   turn: AssistantTurn;
   onOpenFile?: (path: string, line?: number) => void;
   onSaveAsNote?: (turnId: string, fullReplyText: string) => void;
+  onExport?: (fullReplyText: string) => void;
   isSaved?: boolean;
 }) {
   const [traceOpen, setTraceOpen] = useState(false);
@@ -2989,6 +3089,18 @@ const AssistantTurnRow = React.memo(function AssistantTurnRow({
               <span>{isSaved ? '已存' : '存为知识卡'}</span>
             </button>
           )}
+          {fullReplyText && onExport && (
+            <button
+              type="button"
+              className="turn-footer-btn"
+              onClick={() => onExport(fullReplyText)}
+              aria-label="生成文件"
+              title="生成 Markdown / Word / PDF 文件并下载"
+            >
+              <FileDown size={13} />
+              <span>生成文件</span>
+            </button>
+          )}
           {clockText && <time className="turn-footer-time">{clockText}</time>}
         </div>
       )}
@@ -3002,12 +3114,14 @@ const Conversation = React.memo(function Conversation({
   onOpenFile,
   onSaveAsNote,
   savedTurnIds,
+  onExport,
 }: {
   events: Event[];
   sessionStatus?: string;
   onOpenFile?: (path: string, line?: number) => void;
   onSaveAsNote?: (turnId: string, fullReplyText: string) => void;
   savedTurnIds?: Set<string>;
+  onExport?: (fullReplyText: string) => void;
 }) {
   const turns = useMemo(
     () => buildConversationTurns(events, sessionStatus),
@@ -3032,6 +3146,7 @@ const Conversation = React.memo(function Conversation({
             turn={turn}
             onOpenFile={onOpenFile}
             onSaveAsNote={onSaveAsNote}
+            onExport={onExport}
             isSaved={Boolean(savedTurnIds?.has(turn.id))}
           />
         );

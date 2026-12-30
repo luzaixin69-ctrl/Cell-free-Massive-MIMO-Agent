@@ -8,7 +8,7 @@
     "server": "tsx server/index.ts",
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
-    "test": "tsx --test server/core.test.ts server/ide.test.ts server/codex-account.test.ts server/codex-storage.test.ts server/directories.test.ts server/llm-settings.test.ts server/agent-tools.test.ts server/acronyms.test.ts server/knowledge.test.ts server/skills.test.ts server/symbols.test.ts server/rebuttal.test.ts src/markdown.test.ts src/conversation-turns.test.ts src/file-tree.test.ts",
+    "test": "tsx --test server/core.test.ts server/ide.test.ts server/codex-account.test.ts server/codex-storage.test.ts server/directories.test.ts server/llm-settings.test.ts server/agent-tools.test.ts server/acronyms.test.ts server/knowledge.test.ts server/skills.test.ts server/skill-loader.test.ts server/doc-export.test.ts server/literature.test.ts server/symbols.test.ts server/rebuttal.test.ts src/markdown.test.ts src/conversation-turns.test.ts src/file-tree.test.ts",
     "smoke:directories": "tsx server/directory-smoke.ts",
     "smoke:lifecycle": "tsx server/lifecycle-smoke.ts",
     "smoke:ide": "tsx server/ide-smoke.ts",
@@ -17,12 +17,14 @@
   },
   "dependencies": {
     "diff": "^8.0.0",
+    "docx": "^9.22.0",
     "express": "^5.1.0",
     "katex": "^0.19.4",
     "lucide-react": "^1.96.0",
     "monaco-editor": "0.52.2",
     "multer": "^2.0.0",
     "pdf-parse": "^2.4.5",
+    "puppeteer-core": "^26.3.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },

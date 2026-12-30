@@ -1,5 +1,6 @@
 import {Router} from 'express';
 import multer from 'multer';
+import {join} from 'node:path';
 import {FileWorkspace} from './files.ts';
 import {EventHub} from './events.ts';
 import {CommandTerminal} from './terminal.ts';
@@ -18,8 +19,20 @@ import {LocalResearchDb} from './local-db.ts';
 import {AcronymService} from './acronyms.ts';
 import {KnowledgeStore, createKnowledgeModelRunner} from './knowledge.ts';
 import {SkillStore, type SkillLang} from './skills.ts';
+import {LOAD_SKILL_TOOLS} from './skill-loader.ts';
 import {SymbolsService} from './symbols.ts';
 import {RebuttalService} from './rebuttal.ts';
+import {exportDocument, probePdfEngines, type ExportFormat} from './doc-export.ts';
+import {
+  LiteratureSettingsStore,
+  searchLiterature,
+  searchCrossref,
+  lookupSemanticScholarByDoi,
+  toBibtex,
+  ieeeJournalAbbrev,
+  type LiteratureItem,
+  type LiteratureSource,
+} from './literature.ts';
 
 export type CreateIdeOptions = {
   researchDataDir?: string;
@@ -61,11 +74,30 @@ export function createIde(
     symbols,
   );
 
+  const literatureSettings = new LiteratureSettingsStore(
+    join(researchDataRoot, 'literature-settings.json'),
+  );
+
   const researchContext: AgentResearchContextProvider = {
     buildTurnContext: (userText: string, projectId?: string) => {
       const kCtx = knowledge.buildAgentKnowledgeContext(userText);
-      const sCtx = skills.buildAgentSkillsPromptBlock();
+      // Progressive disclosure: L1 catalogue always, L2 bodies only for forced-on skills
+      // and (in automatic mode) skills whose triggers match this turn's task.
+      const sCtx = skills.buildAgentSkillsPromptBlock(userText, {
+        conversationKey: projectId || 'default',
+      });
       const symCtx = symbols.buildAgentSymbolsPromptBlock(projectId);
+      // Surface the per-turn token cost so the UI can show exactly what was loaded.
+      hub.emit({
+        type: 'skill-context',
+        projectId,
+        mode: sCtx.mode,
+        l1Tokens: sCtx.l1Tokens,
+        totalTokens: sCtx.totalTokens,
+        loaded: sCtx.loaded,
+        skipped: sCtx.skipped,
+        query: String(userText || '').slice(0, 120),
+      });
       return {
         knowledgeBlock: kCtx.promptBlock,
         skillsBlock: sCtx.promptBlock,
@@ -690,6 +722,76 @@ export function createIde(
     });
   });
 
+  // --- 3b. Progressive SKILL loading (L1 / L2 / L3).
+  //     Registered before the generic /skills/:id routes, otherwise Express
+  //     matches PUT /skills/loader as an update of a skill named "loader". ---
+  router.get('/skills/loader', (req, res) => {
+    const key = typeof req.query.projectId === 'string' ? req.query.projectId : 'default';
+    res.json({
+      settings: skills.getLoaderSettings(),
+      catalogue: skills.catalogue(),
+      lastLoad: skills.lastLoadRecord(key) ?? null,
+      tools: LOAD_SKILL_TOOLS.map((t) => ({
+        name: t.function.name,
+        description: t.function.description,
+      })),
+    });
+  });
+
+  router.put('/skills/loader', (req, res) => {
+    try {
+      const settings = skills.updateLoaderSettings({
+        mode: req.body?.mode,
+        maxAutoSkills: req.body?.maxAutoSkills,
+        promptLang: req.body?.promptLang,
+      });
+      res.json({settings, catalogue: skills.catalogue()});
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  /** Backs the load_skill tool, and the "预览本轮会注入什么" button in the UI. */
+  router.post('/skills/load', (req, res) => {
+    try {
+      const key = typeof req.body?.projectId === 'string' ? req.body.projectId : 'default';
+      res.json(skills.loadSkillBody(String(req.body?.name || ''), key));
+    } catch (e) {
+      sendError(res, e, 404);
+    }
+  });
+
+  router.post('/skills/load-reference', (req, res) => {
+    try {
+      const key = typeof req.body?.projectId === 'string' ? req.body.projectId : 'default';
+      res.json(skills.loadSkillReference(String(req.body?.referenceId || ''), key));
+    } catch (e) {
+      sendError(res, e, 404);
+    }
+  });
+
+  /** Dry run of the matcher: what would this task load, and at what token cost. */
+  router.post('/skills/preview', (req, res) => {
+    try {
+      const query = String(req.body?.query || '');
+      const preview = skills.buildAgentSkillsPromptBlock(query, {
+        conversationKey: `preview:${Date.now()}`,
+        mode: req.body?.mode,
+        alreadyLoaded: [],
+      });
+      res.json({
+        mode: preview.mode,
+        l1: preview.l1,
+        l1Tokens: preview.l1Tokens,
+        loaded: preview.loaded,
+        skipped: preview.skipped,
+        totalTokens: preview.totalTokens,
+      });
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
   router.post('/skills', uploadSkill.single('file'), (req, res) => {
     try {
       const content = req.file
@@ -1041,6 +1143,123 @@ export function createIde(
     }
   });
 
+  // --- 9. Document export (md / html / docx / pdf) ---
+  router.get('/export/engines', async (_req, res) => {
+    try {
+      res.json(await probePdfEngines());
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.post('/export', async (req, res) => {
+    try {
+      const format = String(req.body?.format || 'md') as ExportFormat;
+      if (!['md', 'html', 'docx', 'pdf'].includes(format)) {
+        throw Error('仅支持导出 md / html / docx / pdf。');
+      }
+      const result = await exportDocument({
+        title: String(req.body?.title || ''),
+        markdown: String(req.body?.markdown ?? ''),
+        subtitle: typeof req.body?.subtitle === 'string' ? req.body.subtitle : undefined,
+        format,
+        mathMode: req.body?.mathMode === 'code' ? 'code' : 'image',
+      });
+      res.json(result);
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  // --- 10. Scholarly literature search (opt-in, no API key, 0 model tokens) ---
+  router.get('/literature/settings', (_req, res) => {
+    res.json({settings: literatureSettings.get()});
+  });
+
+  router.put('/literature/settings', (req, res) => {
+    try {
+      const settings = literatureSettings.update({
+        enabled: req.body?.enabled === true,
+        sources: Array.isArray(req.body?.sources) ? req.body.sources : undefined,
+        timeoutMs: req.body?.timeoutMs,
+      });
+      res.json({settings});
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  router.post('/literature/search', async (req, res) => {
+    try {
+      literatureSettings.assertEnabled();
+      const current = literatureSettings.get();
+      // Only a query the user typed or selected may leave the machine. The request body
+      // carries nothing else, and the server never pulls file or manuscript text in here.
+      const query = String(req.body?.query || '').trim();
+      if (!query) throw Error('检索词不能为空。');
+      const requested: LiteratureSource[] | undefined = Array.isArray(req.body?.sources)
+        ? req.body.sources.filter((s: unknown) => current.sources.includes(s as LiteratureSource))
+        : undefined;
+      const result = await searchLiterature(query, {
+        limit: Number.isFinite(req.body?.limit) ? Math.min(30, Math.max(1, req.body.limit)) : 12,
+        timeoutMs: current.timeoutMs,
+        sources: requested && requested.length > 0 ? requested : current.sources,
+      });
+      res.json(result);
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  /** Verify / complete an entry against Crossref, then enrich citations from S2 by DOI. */
+  router.post('/literature/resolve', async (req, res) => {
+    try {
+      literatureSettings.assertEnabled();
+      const current = literatureSettings.get();
+      const doi = typeof req.body?.doi === 'string' ? req.body.doi.trim() : '';
+      const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+      if (!doi && !title) throw Error('请提供 DOI 或标题。');
+      const cr = await searchCrossref(title, {
+        doi: doi || undefined,
+        limit: 1,
+        timeoutMs: current.timeoutMs,
+      });
+      const item = cr.items[0];
+      let citations: number | undefined;
+      let s2Status = null as unknown;
+      if (item?.doi && current.sources.includes('semanticscholar')) {
+        const s2 = await lookupSemanticScholarByDoi(item.doi, {timeoutMs: current.timeoutMs});
+        citations = s2.item?.citationCount;
+        s2Status = s2.status;
+      }
+      res.json({
+        item: item ? {...item, citationCount: citations ?? item.citationCount} : null,
+        crossref: cr.status,
+        semanticScholar: s2Status,
+      });
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
+  /** Pure formatting — runs offline and costs nothing. */
+  router.post('/literature/bibtex', (req, res) => {
+    try {
+      const raw = req.body?.item;
+      if (!raw || typeof raw !== 'object') throw Error('缺少文献条目。');
+      const bibtex = toBibtex(raw as LiteratureItem, {
+        abbreviateJournal: req.body?.abbreviateJournal !== false,
+        key: typeof req.body?.key === 'string' ? req.body.key : undefined,
+      });
+      res.json({
+        bibtex,
+        abbreviatedVenue: raw.venue ? ieeeJournalAbbrev(String(raw.venue)) : undefined,
+      });
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
   return {
     router,
     files,
@@ -1052,6 +1271,8 @@ export function createIde(
     skills,
     symbols,
     rebuttal,
+    literatureSettings,
+    researchContext,
     db,
     close: () => {
       terminal.close();

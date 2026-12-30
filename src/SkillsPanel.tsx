@@ -22,6 +22,34 @@ import {
 } from 'lucide-react';
 import MarkdownMessage from './MarkdownMessage';
 
+export type SkillLoaderSettings = {
+  mode: 'auto' | 'manual';
+  maxAutoSkills: number;
+  promptLang: 'zh' | 'en' | 'original';
+};
+
+export type SkillCatalogueEntry = {
+  id: string;
+  handle: string;
+  name: string;
+  nameEn?: string;
+  trigger: string;
+  triggerEn: string;
+  enabled: boolean;
+  source: 'builtin' | 'user';
+  estimatedTokens: number;
+  l1Tokens: number;
+  references: {id: string; title: string; summary: string; tokens: number}[];
+};
+
+type LoaderPreview = {
+  mode: 'auto' | 'manual';
+  l1Tokens: number;
+  totalTokens: number;
+  loaded: {id: string; handle: string; name: string; tokens: number; trigger: string; score?: number; matched?: string[]}[];
+  skipped: {id: string; handle: string; name: string; reason: string}[];
+};
+
 export type SkillLang = 'zh' | 'en';
 
 export type ResearchSkill = {
@@ -121,6 +149,11 @@ export default function SkillsPanel({
   const [copied, setCopied] = useState(false);
 
   const [error, setError] = useState('');
+  const [loader, setLoader] = useState<SkillLoaderSettings | null>(null);
+  const [catalogue, setCatalogue] = useState<SkillCatalogueEntry[]>([]);
+  const [previewQuery, setPreviewQuery] = useState('');
+  const [preview, setPreview] = useState<LoaderPreview | null>(null);
+  const [previewBusy, setPreviewBusy] = useState(false);
   const [translateEst, setTranslateEst] = useState<TranslateEstimate | null>(null);
   const [translating, setTranslating] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -174,7 +207,47 @@ export default function SkillsPanel({
         .then((d) => onSkillsChange(d.skills))
         .catch((e) => setError((e as Error).message));
     }
+    void ideReq<{settings: SkillLoaderSettings; catalogue: SkillCatalogueEntry[]}>('/skills/loader')
+      .then((d) => {
+        setLoader(d.settings);
+        setCatalogue(d.catalogue);
+      })
+      .catch((e) => setError((e as Error).message));
   }, []);
+
+  const patchLoader = async (patch: Partial<SkillLoaderSettings>) => {
+    setError('');
+    try {
+      const d = await ideReq<{settings: SkillLoaderSettings; catalogue: SkillCatalogueEntry[]}>(
+        '/skills/loader',
+        {...loader, ...patch},
+        'PUT',
+      );
+      setLoader(d.settings);
+      setCatalogue(d.catalogue);
+      onNotify(
+        d.settings.mode === 'auto'
+          ? '已切换为自动匹配：按当前任务按需加载 SKILL 正文。'
+          : '已切换为手动模式：只注入你手动启用的 SKILL。',
+      );
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+
+  const runPreview = async () => {
+    setPreviewBusy(true);
+    setError('');
+    try {
+      setPreview(await ideReq<LoaderPreview>('/skills/preview', {query: previewQuery}));
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setPreviewBusy(false);
+    }
+  };
+
+  const l1TotalTokens = catalogue.reduce((sum, c) => sum + c.l1Tokens, 0);
 
   // Fetch translation estimate when user switches to a missing target language
   useEffect(() => {
@@ -226,7 +299,7 @@ export default function SkillsPanel({
       onSkillsChange(res.skills);
       onNotify(
         !skill.enabled
-          ? `已启用「${skill.name}」，将作为写作/审查文本规范注入 Agent 对话。`
+          ? `已强制常驻「${skill.name}」，每轮都会注入正文（不再依赖自动匹配）。`
           : `已停用「${skill.name}」。`,
       );
     } catch (e) {
@@ -421,11 +494,12 @@ export default function SkillsPanel({
         <div className="rp-title-block">
           <div className="rp-title-row">
             <Sparkles size={16} />
-            <h3>科研 Skills（已启用 {enabledCount} / {skills.length}）</h3>
+            <h3>科研 Skills（强制启用 {enabledCount} / {skills.length}）</h3>
           </div>
           <p className="rp-subtitle">
-            内置 5 套双语科研规范，支持按标签筛选、复制为可编辑副本与自定义微调；已启用项预估注入约{' '}
-            <b>{enabledTotalTokens.toLocaleString()}</b> Tokens，原文永不被翻译覆盖。
+            渐进式三级加载：L1 目录常驻约 <b>{l1TotalTokens.toLocaleString()}</b> Token，L2 正文按任务匹配加载，
+            L3 参考资料仅在正文指示时加载。手动强制启用的 {enabledCount} 项每轮固定注入约{' '}
+            <b>{enabledTotalTokens.toLocaleString()}</b> Token。
           </p>
         </div>
         <div className="rp-header-actions">
@@ -465,6 +539,131 @@ export default function SkillsPanel({
             <X size={13} />
           </button>
         </div>
+      )}
+
+      {!selectedSkill && loader && (
+        <section className="skill-loader-box">
+          <div className="slb-head">
+            <div>
+              <strong>加载策略</strong>
+              <p>
+                自动模式下，模型只看到每个 SKILL 的一句话触发描述；命中当前任务时才把正文读进上下文。
+              </p>
+            </div>
+            <div className="slb-mode">
+              <button
+                type="button"
+                className={loader.mode === 'auto' ? 'active' : ''}
+                onClick={() => void patchLoader({mode: 'auto'})}
+              >
+                自动匹配
+              </button>
+              <button
+                type="button"
+                className={loader.mode === 'manual' ? 'active' : ''}
+                onClick={() => void patchLoader({mode: 'manual'})}
+              >
+                仅手动
+              </button>
+            </div>
+          </div>
+
+          <div className="slb-controls">
+            <label>
+              <span>每轮自动加载上限</span>
+              <select
+                value={loader.maxAutoSkills}
+                disabled={loader.mode !== 'auto'}
+                onChange={(e) => void patchLoader({maxAutoSkills: Number(e.target.value)})}
+              >
+                {[0, 1, 2, 3, 4, 5].map((v) => (
+                  <option key={v} value={v}>
+                    {v} 个
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              <span>注入正文语言</span>
+              <select
+                value={loader.promptLang}
+                onChange={(e) =>
+                  void patchLoader({promptLang: e.target.value as SkillLoaderSettings['promptLang']})
+                }
+              >
+                <option value="original">原文（中文）</option>
+                <option value="zh">中文</option>
+                <option value="en">English</option>
+              </select>
+            </label>
+          </div>
+
+          <div className="slb-preview">
+            <input
+              value={previewQuery}
+              placeholder="输入一句任务，预览本轮会加载哪些 SKILL 与 Token 开销"
+              onChange={(e) => setPreviewQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void runPreview();
+                }
+              }}
+            />
+            <button type="button" disabled={previewBusy} onClick={() => void runPreview()}>
+              {previewBusy ? <Loader2 size={13} className="spin" /> : <Search size={13} />}
+              <span>预览</span>
+            </button>
+          </div>
+
+          {preview && (
+            <div className="slb-preview-result">
+              <p>
+                L1 目录 <b>{preview.l1Tokens}</b> + 正文{' '}
+                <b>{(preview.totalTokens - preview.l1Tokens).toLocaleString()}</b> = 本轮共{' '}
+                <b>{preview.totalTokens.toLocaleString()}</b> Token
+              </p>
+              <ul>
+                {preview.loaded.length === 0 && <li className="muted">没有命中任何 SKILL，只付 L1 目录的钱。</li>}
+                {preview.loaded.map((e) => (
+                  <li key={e.id}>
+                    <CheckCircle2 size={12} />
+                    <code>{e.handle}</code>
+                    <span>
+                      {e.trigger === 'manual-on' ? '手动启用' : `自动匹配（分 ${e.score ?? 0}）`}
+                      {e.matched && e.matched.length > 0 ? ` · 命中 ${e.matched.slice(0, 3).join('、')}` : ''}
+                    </span>
+                    <em>{e.tokens.toLocaleString()} token</em>
+                  </li>
+                ))}
+                {preview.skipped.map((e) => (
+                  <li key={e.id} className="muted">
+                    <X size={12} />
+                    <code>{e.handle}</code>
+                    <span>{e.reason}</span>
+                    <em>0 token</em>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          <details className="slb-catalogue">
+            <summary>L1 目录内容（模型每轮都能看到这些触发描述）</summary>
+            <ul>
+              {catalogue.map((c) => (
+                <li key={c.id}>
+                  <code>{c.handle}</code>
+                  <span>{c.trigger}</span>
+                  <em>
+                    L1 {c.l1Tokens} / L2 {c.estimatedTokens.toLocaleString()} token
+                    {c.references.length > 0 && ` / L3 ×${c.references.length}`}
+                  </em>
+                </li>
+              ))}
+            </ul>
+          </details>
+        </section>
       )}
 
       {showImport && !selectedSkill && (
@@ -957,8 +1156,13 @@ export default function SkillsPanel({
                         className={`rp-enable-pill ${skill.enabled ? 'on' : 'off'}`}
                         onClick={() => void toggleEnabled(skill)}
                         aria-pressed={skill.enabled}
+                        title={
+                          skill.enabled
+                            ? '每轮固定注入正文（跳过自动匹配）'
+                            : '不强制注入；自动模式下按任务匹配时才加载'
+                        }
                       >
-                        {skill.enabled ? '已启用' : '启用'}
+                        {skill.enabled ? '常驻启用' : '强制启用'}
                       </button>
                       <button
                         type="button"

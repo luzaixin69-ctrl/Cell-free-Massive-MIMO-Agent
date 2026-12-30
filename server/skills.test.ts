@@ -67,7 +67,9 @@ test('built-in bilingual skills, user import, toggle, delete, SQLite persistence
     // 1. Built-in 5 skills have explicit sample badge, tags, token estimate, and complete zh/en bilingual text
     const initial = store.list();
     assert.equal(initial.length, 5);
-    assert.ok(initial.every((s) => s.source === 'builtin' && s.sourceBadge === '内置自编示例'));
+    assert.ok(initial.every((s) => s.source === 'builtin' && s.sourceBadge === '内置'));
+    // Progressive loading: built-ins start un-forced, so no body is injected unless matched.
+    assert.ok(initial.every((s) => s.enabled === false));
     assert.ok(initial.every((s) => Boolean(s.translations.zh?.text) && Boolean(s.translations.en?.text)));
     assert.ok(initial.every((s) => Array.isArray(s.tags) && s.tags.length >= 2 && s.estimatedTokens > 0));
     assert.throws(() => store.delete(initial[0].id), /不支持删除/);
@@ -132,7 +134,7 @@ Always quote the reviewer comment verbatim and highlight exact revision lines.
 
     // 5. Verify Agent prompt injection includes ONLY enabled skills with security boundary
     store.setEnabled(initial[0].id, false);
-    const block = store.buildAgentSkillsPromptBlock();
+    const block = store.buildAgentSkillsPromptBlock('');
     assert.ok(block.promptBlock.includes('安全边界强制声明'));
     assert.ok(block.promptBlock.includes('Reviewer Response Guide'));
     assert.ok(!block.promptBlock.includes(initial[0].name));
@@ -150,7 +152,7 @@ Always quote the reviewer comment verbatim and highlight exact revision lines.
       {
         buildTurnContext: () => ({
           knowledgeBlock: '',
-          skillsBlock: store.buildAgentSkillsPromptBlock().promptBlock,
+          skillsBlock: store.buildAgentSkillsPromptBlock('').promptBlock,
           mountedTopics: [],
           knowledgeHitCount: 0,
           enabledSkills: store.getEnabled().map((s) => ({id: s.id, name: s.name})),
