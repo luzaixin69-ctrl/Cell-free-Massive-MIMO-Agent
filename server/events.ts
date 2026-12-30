@@ -43,6 +43,11 @@ export class EventHub {
     return full;
   }
 
+  accountChanged() {
+    // A project-independent invalidation, with no payload or replay history.
+    for (const client of this.clients) this.safeWrite(client, 'event: account-changed\ndata: {}\n\n');
+  }
+
   private safeWrite(client: SseClient, chunk: string) {
     const {res} = client;
     if (res.writableEnded || res.destroyed) {

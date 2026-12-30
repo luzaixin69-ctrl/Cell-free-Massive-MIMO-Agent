@@ -1,4 +1,5 @@
 import {useEffect, useState} from 'react';
+import type {ModelConnection} from './useModelConnection';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -47,17 +48,6 @@ export type PublicModelSettings = {
   presets: ProviderPreset[];
 };
 
-export type ModelStatus = {
-  available: boolean;
-  loggedIn: boolean;
-  mode: string;
-  message: string;
-  version?: string;
-  providerMode?: string;
-  modelName?: string;
-  baseUrl?: string;
-  presetId?: string;
-};
 
 async function apiJson<T = any>(path: string, body?: unknown, method?: string): Promise<T> {
   const r = await fetch('/api' + path, {
@@ -74,8 +64,7 @@ export default function SettingsModal({
   initialTab,
   prefs,
   onChangePrefs,
-  model,
-  onModelUpdated,
+  connection,
   profile,
   onProfileChange,
   onSaveProfile,
@@ -85,8 +74,7 @@ export default function SettingsModal({
   initialTab: SettingsTab;
   prefs: UiPreferences;
   onChangePrefs: (next: UiPreferences) => void;
-  model: ModelStatus;
-  onModelUpdated: (status: ModelStatus, settings?: PublicModelSettings) => void;
+  connection: ModelConnection;
   profile: {name: string; focus: string; terms: string; notes?: string} | undefined;
   onProfileChange: (next: any) => void;
   onSaveProfile: () => Promise<void>;
@@ -107,11 +95,21 @@ export default function SettingsModal({
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ok: boolean; message: string; detail?: string; latencyMs?: number}>();
   const [formError, setFormError] = useState('');
-  const [loginUrl, setLoginUrl] = useState('');
+  const {model, codex, login, waiting, link, authorizing, refresh} = connection;
+  const loginAction = async (action: Parameters<ModelConnection['authorize']>[0]) => {
+    setFormError('');
+    setTestResult(undefined);
+    try {
+      await connection.authorize(action);
+    } catch (e) {
+      setFormError((e as Error).message);
+    }
+  };
 
-  const loadSettings = async () => {
+  const loadSettings = async (signal: AbortSignal) => {
     try {
       const data = await apiJson<PublicModelSettings>('/ide/settings/model');
+      if (signal.aborted) return;
       setSettings(data);
       setMode(data.mode);
       setPresetId(data.presetId);
@@ -129,7 +127,9 @@ export default function SettingsModal({
   }, [initialTab]);
 
   useEffect(() => {
-    void loadSettings();
+    const controller = new AbortController();
+    void loadSettings(controller.signal);
+    return () => controller.abort();
   }, []);
 
   const applyPreset = (p: ProviderPreset) => {
@@ -150,9 +150,9 @@ export default function SettingsModal({
     setBusy(true);
     setFormError('');
     try {
-      const res = await apiJson<{settings: PublicModelSettings; status: ModelStatus}>(
+      const res = await apiJson<{settings: PublicModelSettings}>(
         '/ide/settings/model',
-        {
+        mode === 'codex' ? {mode} : {
           mode,
           presetId,
           baseUrl,
@@ -163,9 +163,11 @@ export default function SettingsModal({
         'PUT',
       );
       setSettings(res.settings);
-      setApiKeyInput('');
-      setClearApiKey(false);
-      onModelUpdated(res.status, res.settings);
+      if (mode === 'openai-compatible') {
+        setApiKeyInput('');
+        setClearApiKey(false);
+      }
+      await refresh(true);
       onNotify(
         mode === 'openai-compatible'
           ? `已保存并激活自定义 API（${res.settings.model}），本地文件工具、对话、润色与问答已同步生效。`
@@ -190,21 +192,14 @@ export default function SettingsModal({
     setFormError('');
     setTestResult(undefined);
     try {
-      const res = await apiJson<{ok: boolean; message: string; detail?: string; latencyMs?: number; status?: ModelStatus}>(
-        '/ide/settings/model/test',
-        mode === 'codex'
-          ? {mode: 'codex'}
-          : {
-              mode: 'openai-compatible',
-              presetId,
-              baseUrl,
-              model: modelName,
-              apiKey: apiKeyInput.trim() || undefined,
-              clearApiKey,
-            },
-      );
-      setTestResult(res);
-      if (res.status) onModelUpdated(res.status);
+      if (mode === 'codex') {
+        await refresh(true);
+        return;
+      }
+      setTestResult(await apiJson('/ide/settings/model/test', {
+        mode, presetId, baseUrl, model: modelName,
+        apiKey: apiKeyInput.trim() || undefined, clearApiKey,
+      }));
     } catch (e) {
       setTestResult({ok: false, message: (e as Error).message});
     } finally {
@@ -358,6 +353,9 @@ export default function SettingsModal({
                   <div>
                     <strong>当前激活：{model.mode}</strong>
                     <small>{model.message}</small>
+                    {mode === 'openai-compatible' && model.providerMode === 'openai-compatible' && codex && (
+                      <small>官方 Codex · {codex.mode}。{login?.message} 如需使用，请选择并保存 Codex 模式。</small>
+                    )}
                   </div>
                 </div>
 
@@ -365,6 +363,7 @@ export default function SettingsModal({
                 <div className="mode-cards">
                   <button
                     type="button"
+                    disabled={!settings || busy || testing}
                     className={`mode-card ${mode === 'codex' ? 'selected' : ''}`}
                     onClick={() => {
                       setMode('codex');
@@ -377,6 +376,7 @@ export default function SettingsModal({
                   </button>
                   <button
                     type="button"
+                    disabled={!settings || busy || testing}
                     className={`mode-card ${mode === 'openai-compatible' ? 'selected' : ''}`}
                     onClick={() => {
                       setMode('openai-compatible');
@@ -391,58 +391,54 @@ export default function SettingsModal({
 
                 {formError && <div className="tool-alert error">{formError}</div>}
 
+                {connection.error && <div className="tool-alert error" role="alert">{connection.error}</div>}
                 {mode === 'codex' ? (
                   <div className="provider-box">
-                    <p>
-                      官方 Codex 客户端负责登录认证与沙箱执行。你可以点击下方按钮通过 ChatGPT 订阅登录，或使用后端已配置的环境变量密钥。
-                    </p>
+                    <div role="status">
+                      <strong>官方 Codex · {codex?.mode ?? '正在检测'}</strong>
+                      <p>{codex?.message}</p>
+                      {codex?.version && <small>{codex.version}</small>}
+                    </div>
+                    {model.providerMode === 'openai-compatible' && (
+                      <small>当前仍使用自定义 API。授权后请点“保存并切换至 Codex 模式”，已保存的 API 配置会保留。</small>
+                    )}
+                    {login && (
+                      <div role="status" className={`tool-alert ${login.phase === 'confirmed' ? 'ok' : waiting ? '' : 'error'}`}>
+                        {login.message}
+                        {waiting && ' 本次等待截至 ' + new Date(login.expiresAt).toLocaleTimeString() + '。'}
+                      </div>
+                    )}
                     <div className="codex-action-list">
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={async () => {
-                          setBusy(true);
-                          setFormError('');
-                          try {
-                            const r = await apiJson<{url: string}>('/ide/login', {});
-                            setLoginUrl(r.url);
-                          } catch (e) {
-                            setFormError((e as Error).message);
-                          } finally {
-                            setBusy(false);
-                          }
-                        }}
-                      >
-                        获取 ChatGPT 官方登录链接
-                      </button>
-                      {loginUrl && (
-                        <a className="inline-ext-link" href={loginUrl} target="_blank" rel="noreferrer">
-                          前往官方页面完成登录 <ExternalLink size={14} />
-                        </a>
-                      )}
-                      {settings?.envApiKeyConfigured && (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={async () => {
-                            setBusy(true);
-                            setFormError('');
-                            try {
-                              await apiJson('/ide/login/api', {});
-                              const st = await apiJson<ModelStatus>('/ide/status');
-                              onModelUpdated(st);
-                              onNotify('已使用后端 OPENAI_API_KEY 激活官方 Codex。');
-                            } catch (e) {
-                              setFormError((e as Error).message);
-                            } finally {
-                              setBusy(false);
-                            }
-                          }}
-                        >
-                          使用后端环境变量 OPENAI_API_KEY 登录 Codex
-                        </button>
+                      {authorizing ? <span role="status">正在联系官方 Codex…</span> : waiting && login ? (
+                        <>
+                          {link && link.id === login.id && login.phase === 'pending' && (
+                            <>
+                              <a className="inline-ext-link" href={link.url} target="_blank" rel="noopener noreferrer">
+                                前往官方页面完成登录 <ExternalLink size={14} />
+                              </a>
+                              {link.userCode && <div>一次性设备码 <strong className="device-code">{link.userCode}</strong>，仅在官方页面输入，切勿转发。</div>}
+                            </>
+                          )}
+                          {!link && login.phase === 'pending' && <small>请继续在原授权页操作。若已关闭，请取消后重试。</small>}
+                          <button type="button" onClick={() => loginAction('cancel')}>取消授权</button>
+                        </>
+                      ) : (
+                        <>
+                          <button type="button" disabled={!settings || busy} onClick={() => loginAction('chatgpt')}>
+                            {login || codex?.loggedIn ? '重新获取 ChatGPT 官方登录链接' : '获取 ChatGPT 官方登录链接'}
+                          </button>
+                          <button type="button" disabled={!settings || busy} onClick={() => loginAction('chatgptDeviceCode')}>
+                            使用官方设备码登录
+                          </button>
+                          {settings?.envApiKeyConfigured && (
+                            <button type="button" disabled={busy} onClick={() => loginAction('api')}>
+                              使用后端环境变量 OPENAI_API_KEY 登录 Codex
+                            </button>
+                          )}
+                        </>
                       )}
                     </div>
+                    <small>请在本机浏览器打开官方链接。若回调失败，可尝试设备码。需 Codex 版本支持，并在 ChatGPT 安全设置中启用设备码登录，工作区账号需管理员允许。</small>
                   </div>
                 ) : (
                   <div className="provider-box">
@@ -572,11 +568,11 @@ export default function SettingsModal({
                 )}
 
                 <div className="settings-footer-bar">
-                  <button type="button" onClick={handleTestConnection} disabled={testing || busy}>
+                  <button type="button" onClick={handleTestConnection} disabled={!settings || testing || busy || authorizing}>
                     <RefreshCw size={15} className={testing ? 'spin' : ''} />
-                    {testing ? '正在测试连接…' : '测试连接'}
+                    {testing ? '正在检查…' : mode === 'codex' ? '重新核实授权' : '测试连接'}
                   </button>
-                  <button type="button" className="primary" onClick={handleSaveModel} disabled={busy || testing}>
+                  <button type="button" className="primary" onClick={handleSaveModel} disabled={!settings || busy || testing || authorizing}>
                     {busy ? '正在保存…' : mode === 'openai-compatible' ? '保存并激活 API 模式' : '保存并切换至 Codex 模式'}
                   </button>
                 </div>

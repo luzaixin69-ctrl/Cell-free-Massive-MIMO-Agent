@@ -6,6 +6,7 @@ import {randomUUID} from 'node:crypto';
 import type {ServerRequest, ThreadStartParams, TurnStartParams, ThreadItem} from './protocol.ts';
 import {FileWorkspace, inside, safePath} from './files.ts';
 import {EventHub, type IdeEvent} from './events.ts';
+import {CodexAccount} from './codex-account.ts';
 import {
   ToolsUnsupportedError,
   type ModelSettingsStore,
@@ -136,8 +137,12 @@ export class CodexTransport implements AgentTransport {
         windowsHide: true,
         stdio: 'pipe',
       });
-      this.proc.stderr.on('data', () => {});
+      const proc = this.proc;
+      proc.stderr.on('data', () => {});
       const failed = () => {
+        if (this.proc !== proc) return;
+        this.proc = undefined;
+        this.initialization = undefined;
         for (const p of this.pending.values()) {
           clearTimeout(p.timer);
           p.reject(Error('官方 Codex 连接已退出。'));
@@ -145,9 +150,11 @@ export class CodexTransport implements AgentTransport {
         this.pending.clear();
         for (const h of this.handlers) h({method: 'bridge/disconnected', params: {}});
       };
+      proc.stdin.on('error', failed);
       this.proc.on('error', failed);
       this.proc.on('exit', failed);
       createInterface({input: this.proc.stdout}).on('line', (line) => {
+        if (proc !== this.proc) return;
         let m: any;
         try {
           m = JSON.parse(line);
@@ -176,7 +183,13 @@ export class CodexTransport implements AgentTransport {
       });
       this.send({method: 'initialized', params: {}});
     })();
-    return this.initialization;
+    const initializing = this.initialization;
+    void initializing.catch(() => {
+      if (this.initialization !== initializing) return;
+      this.initialization = undefined;
+      this.proc?.kill();
+    });
+    return initializing;
   }
 
   async call(method: string, params: unknown) {
@@ -209,6 +222,7 @@ type PendingApproval = {
 
 export class CodexCodingAgent implements CodingAgentAdapter {
   sessions: AgentSession[];
+  readonly account: CodexAccount;
   approvals = new Map<string, PendingApproval>();
   private localApprovalResolvers = new Map<
     string,
@@ -236,6 +250,7 @@ export class CodexCodingAgent implements CodingAgentAdapter {
         if (typeof ev.id === 'number' && ev.id > maxPersistedId) maxPersistedId = ev.id;
       }
     }
+    this.account = new CodexAccount(transport, () => hub.accountChanged());
     this.hub.seedSequence(maxPersistedId);
     transport.subscribe((m) => this.receive(m));
   }
@@ -350,53 +365,22 @@ export class CodexCodingAgent implements CodingAgentAdapter {
     return s;
   }
 
-  async codexStatus() {
-    try {
-      const r = await this.transport.call('account/read', {refreshToken: false});
-      const mode = r.account?.type;
-      return {
-        available: true,
-        loggedIn: !!r.account,
-        providerMode: 'codex' as const,
-        mode: mode === 'chatgpt' ? 'ChatGPT 订阅' : mode === 'apiKey' ? 'Codex API key' : mode || '未登录',
-        message: r.account
-          ? '官方 Codex 已连接。只在发送任务后访问项目。'
-          : '官方 Codex 已连接，请自行完成官方登录，或切换到自定义 OpenAI 兼容 API 模式。',
-        version: this.transport.version,
-      };
-    } catch (e) {
-      return {
-        available: false,
-        loggedIn: false,
-        providerMode: 'codex' as const,
-        mode: '未接入',
-        message: (e as Error).message,
-        version: this.transport.version,
-      };
-    }
+  codexStatus() {
+    return this.account.status();
   }
 
-  async status() {
-    if (this.modelSettings && this.modelSettings.getInternal().mode === 'openai-compatible') {
-      return this.modelSettings.buildOpenAiCompatibleStatus();
+  async status(includeCodex = false) {
+    const custom = () => this.modelSettings?.getInternal().mode === 'openai-compatible';
+    if (custom() && !includeCodex) {
+      return this.modelSettings!.buildOpenAiCompatibleStatus();
     }
-    return this.codexStatus();
+    const codex = await this.codexStatus();
+    // Recheck after the RPC. The user may have saved a different provider.
+    return custom() ? {...this.modelSettings!.buildOpenAiCompatibleStatus(), codex} : codex;
   }
 
-  async login() {
-    const r = await this.transport.call('account/login/start', {type: 'chatgpt'});
-    const u = new URL(r.authUrl);
-    if (
-      u.protocol !== 'https:' ||
-      !(
-        u.hostname === 'chatgpt.com' ||
-        u.hostname === 'auth.openai.com' ||
-        u.hostname.endsWith('.openai.com')
-      )
-    ) {
-      throw Error('无法确认官方登录链接。');
-    }
-    return {url: u.href};
+  login(type: 'chatgpt' | 'chatgptDeviceCode' = 'chatgpt') {
+    return this.account.start(type);
   }
 
   apiConfiguration() {
@@ -410,6 +394,7 @@ export class CodexCodingAgent implements CodingAgentAdapter {
   }
 
   async loginApi() {
+    if (this.account.pending) throw Error('请先取消正在进行的 ChatGPT 授权。');
     const key = this.apiKeySource();
     if (!key) {
       throw Error('未配置后端 OPENAI_API_KEY；请设置后重启服务，或在设置面板中配置自定义 API。');
@@ -1252,7 +1237,13 @@ export class CodexCodingAgent implements CodingAgentAdapter {
   }
 
   receive(message: any) {
+    if (message.id === undefined &&
+        ['account/login/completed', 'account/updated'].includes(message.method)) {
+      this.account.receive(message.method, message.params);
+      return;
+    }
     if (message.method === 'bridge/disconnected') {
+      this.account.receive(message.method, message.params);
       for (const s of this.sessions) {
         if (['running', 'canceling'].includes(s.status)) {
           s.status = 'idle';
@@ -1390,6 +1381,7 @@ export class CodexCodingAgent implements CodingAgentAdapter {
     this.localApprovalResolvers.clear();
     for (const c of this.apiAborts.values()) c.abort();
     this.apiAborts.clear();
+    this.account.close();
     this.transport.close();
   }
 }

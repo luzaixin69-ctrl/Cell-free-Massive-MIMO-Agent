@@ -100,6 +100,10 @@ export function createIde(
   });
 
   const router = Router();
+  router.use(['/status', '/login', '/settings/model'], (_req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    next();
+  });
 
   const sendError = (res: any, e: unknown, fallbackStatus = 400) => {
     const err = e as any;
@@ -166,11 +170,7 @@ export function createIde(
         ok: st.available && st.loggedIn,
         mode: 'codex',
         latencyMs,
-        message: st.loggedIn
-          ? `官方 Codex 连接正常（${st.mode}${st.version ? ' · ' + st.version : ''}）。`
-          : st.available
-            ? `官方 Codex CLI 已就绪（${st.version || '已安装'}），但当前尚未登录，请点击获取官方登录链接或切换至自定义 API 模式。`
-            : `未检测到官方 Codex：${st.message}`,
+        message: `${st.mode} · ${st.message}`,
         status: st,
       });
       return;
@@ -256,8 +256,17 @@ export function createIde(
     agent.approve(String(req.params.id), req.body.decision);
     res.json({ok: true});
   });
-  router.get('/status', async (_req, res) => res.json(await agent.status()));
-  router.post('/login', async (_req, res) => res.json(await agent.login()));
+  router.get('/status', async (req, res) =>
+    res.json(await agent.status(req.query.codex === '1' || agent.account.pending)),
+  );
+  router.post('/login', async (req, res) => {
+    const type = req.body?.type ?? 'chatgpt';
+    if (type !== 'chatgpt' && type !== 'chatgptDeviceCode') throw Error('不支持此授权方式。');
+    res.json(await agent.login(type));
+  });
+  router.post('/login/cancel', (req, res) => {
+    res.json({canceled: agent.account.cancel(req.body?.id)});
+  });
   router.get('/terminal', (req, res) => res.json(terminal.list(String(req.query.projectId))));
   router.post('/terminal', (req, res) =>
     res.json(terminal.start(req.body.projectId, req.body.command)),

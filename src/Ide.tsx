@@ -68,7 +68,8 @@ import KnowledgePanel, {type KnowledgeOverview} from './KnowledgePanel';
 import SkillsPanel, {type ResearchSkill} from './SkillsPanel';
 import SymbolsPanel, {type ProjectSymbolsReport} from './SymbolsPanel';
 import RebuttalPanel, {type RebuttalRound} from './RebuttalPanel';
-import SettingsModal, {type ModelStatus, type SettingsTab} from './SettingsModal';
+import SettingsModal, {type SettingsTab} from './SettingsModal';
+import {useModelConnection} from './useModelConnection';
 import {applyUiPreferences, loadUiPreferences, type UiPreferences} from './theme';
 import './ide.css';
 
@@ -204,12 +205,6 @@ export default function Ide() {
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
 
-  const [model, setModel] = useState<ModelStatus>({
-    available: false,
-    loggedIn: false,
-    mode: '正在检测',
-    message: '正在读取模型与 API 连接状态',
-  });
   const [rootModal, setRootModal] = useState(false);
   const [rootInput, setRootInput] = useState('');
   const [pickingNative, setPickingNative] = useState(false);
@@ -217,6 +212,10 @@ export default function Ide() {
   const [removingProject, setRemovingProject] = useState(false);
   const [preview, setPreview] = useState<any>();
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const modelConnection = useModelConnection(settingsOpen);
+  const {model, refresh: refreshModel} = modelConnection;
+  const modelLabel = model.loggedIn ? model.mode
+    : modelConnection.waiting ? 'Codex 授权中' : '连接模型';
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('appearance');
   const [profile, setProfile] = useState<any>();
   const [acronymReport, setAcronymReport] = useState<AcronymScanReport>();
@@ -345,9 +344,6 @@ export default function Ide() {
       const previous = localStorage.getItem('local-ide-project');
       if (p.projects.some((x: Project) => x.id === previous)) setProjectId(previous!);
     });
-    void ide('/status')
-      .then(setModel)
-      .catch((e) => setNotice(e.message));
     void api('/project')
       .then((p) => setProfile(p.profile))
       .catch(() => {});
@@ -443,6 +439,7 @@ export default function Ide() {
       .then((d) => setRebuttalRounds(Array.isArray(d?.rounds) ? d.rounds : []))
       .catch(() => {});
     const source = new EventSource('/api/ide/events?projectId=' + projectId);
+    source.addEventListener('account-changed', () => void refreshModel(true));
     let hadDisconnect = false;
 
     type BufferedDelta = {
@@ -1264,7 +1261,7 @@ export default function Ide() {
             title={model.message}
           >
             <span className={`status-dot ${model.loggedIn ? 'ok' : 'warn'}`} />
-            <span>{model.loggedIn ? model.mode : '连接模型'}</span>
+            <span>{modelLabel}</span>
           </button>
 
           <button
@@ -1805,7 +1802,7 @@ export default function Ide() {
                         title={model.message}
                       >
                         <span className={`status-dot ${model.loggedIn ? 'ok' : 'warn'}`} />
-                        <span>{model.loggedIn ? model.mode : '连接模型'}</span>
+                        <span>{modelLabel}</span>
                         <ChevronDown size={12} />
                       </button>
 
@@ -2627,8 +2624,7 @@ export default function Ide() {
           initialTab={settingsTab}
           prefs={prefs}
           onChangePrefs={setPrefs}
-          model={model}
-          onModelUpdated={(status) => setModel(status)}
+          connection={modelConnection}
           profile={profile}
           onProfileChange={setProfile}
           onSaveProfile={async () => {
