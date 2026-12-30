@@ -245,6 +245,24 @@ test('callback triggers bounded retries without a browser or another notificatio
   assert.equal((await agent.codexStatus()).login?.phase, 'confirmed');
 });
 
+test('a real API key account is valid for Codex but never proof of ChatGPT authorization', async t => {
+  t.mock.timers.enable({apis: ['Date', 'setTimeout'], now: 100});
+  const {agent, transport} = setup(t);
+  transport.account = {type: 'apiKey'};
+  await agent.login();
+  transport.complete(1);
+  transport.update();
+  const reading = await agent.codexStatus();
+  assert.equal(reading.accountType, 'apiKey');
+  assert.equal(reading.loggedIn, true);
+  assert.equal(reading.planType, undefined);
+  t.mock.timers.tick(10_000);
+  const result = await agent.codexStatus();
+  assert.equal(result.login?.phase, 'failed');
+  assert.match(result.login.message, /API key/);
+  assert.deepEqual(transport.canceled, []);
+});
+
 test('callback verification expires after ten seconds without canceling completed login', async t => {
   t.mock.timers.enable({apis: ['Date', 'setTimeout'], now: 100});
   const {agent, transport} = setup(t);

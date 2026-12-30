@@ -96,7 +96,13 @@ export default function SettingsModal({
   const [testResult, setTestResult] = useState<{ok: boolean; message: string; detail?: string; latencyMs?: number}>();
   const [formError, setFormError] = useState('');
   const {model, codex, login, waiting, link, authorizing, refresh} = connection;
+  const usingCodexKey = codex?.accountType === 'apiKey';
+  const codexMessage = usingCodexKey
+    ? '本机 Codex 正使用 API key，尚未识别 ChatGPT 订阅。要改用订阅，请通过官方链接或设备码授权，确认显示 ChatGPT 和套餐后再使用。'
+    : codex?.message;
   const loginAction = async (action: Parameters<ModelConnection['authorize']>[0]) => {
+    if (action === 'api' && codex?.accountType === 'chatgpt' &&
+        !window.confirm('这会将本机 Codex 从 ChatGPT 登录切换为后端 API key。确认切换吗？')) return;
     setFormError('');
     setTestResult(undefined);
     try {
@@ -352,9 +358,9 @@ export default function SettingsModal({
                   <span className={`status-led ${model.loggedIn ? 'ok' : 'warn'}`} />
                   <div>
                     <strong>当前激活：{model.mode}</strong>
-                    <small>{model.message}</small>
+                    <small>{model.providerMode === 'codex' ? codexMessage : model.message}</small>
                     {mode === 'openai-compatible' && model.providerMode === 'openai-compatible' && codex && (
-                      <small>官方 Codex · {codex.mode}。{login?.message || codex.message} 如需使用，请选择并保存 Codex 模式。</small>
+                      <small>官方 Codex · {codex.mode}。{login?.message || codexMessage} 如需使用，请选择并保存 Codex 模式。</small>
                     )}
                   </div>
                 </div>
@@ -396,7 +402,7 @@ export default function SettingsModal({
                   <div className="provider-box">
                     <div role="status">
                       <strong>官方 Codex · {codex?.mode ?? '正在检测'}</strong>
-                      {login?.phase !== 'verifying' && login?.message !== codex?.message && <p>{codex?.message}</p>}
+                      {login?.phase !== 'verifying' && login?.message !== codexMessage && <p>{codexMessage}</p>}
                       {codex?.version && <small>{codex.version}</small>}
                     </div>
                     {model.providerMode === 'openai-compatible' && (
@@ -429,14 +435,14 @@ export default function SettingsModal({
                       ) : (
                         <>
                           <button type="button" disabled={!settings || busy} onClick={() => loginAction('chatgpt')}>
-                            {login || codex?.loggedIn ? '重新获取 ChatGPT 官方登录链接' : '获取 ChatGPT 官方登录链接'}
+                            {usingCodexKey ? '获取 ChatGPT 官方登录链接，改用订阅' : login || codex?.loggedIn ? '重新获取 ChatGPT 官方登录链接' : '获取 ChatGPT 官方登录链接'}
                           </button>
                           <button type="button" disabled={!settings || busy} onClick={() => loginAction('chatgptDeviceCode')}>
                             使用官方设备码登录
                           </button>
                           {settings?.envApiKeyConfigured && (
                             <button type="button" disabled={busy} onClick={() => loginAction('api')}>
-                              使用后端环境变量 OPENAI_API_KEY 登录 Codex
+                              改用后端 OPENAI_API_KEY 登录 Codex（切换本机登录方式）
                             </button>
                           )}
                         </>
