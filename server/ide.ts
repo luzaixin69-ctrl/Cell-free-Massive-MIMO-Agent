@@ -830,6 +830,21 @@ export function createIde(
     }
   });
 
+  router.post('/rebuttal/rounds/:id/regroup', (req, res) => {
+    try {
+      const projectId = String(req.body?.projectId || '');
+      const roundId = req.params.id;
+      if (req.body?.confirm !== true) {
+        res.json(rebuttal.previewRegroup(projectId, roundId));
+        return;
+      }
+      rebuttal.applyRegroup(projectId, roundId, req.body.version, req.body.edits);
+      res.json({rounds: rebuttal.listRounds(projectId)});
+    } catch (e) {
+      sendError(res, e);
+    }
+  });
+
   router.post('/rebuttal/parse', (req, res) => {
     try {
       const projectId = String(req.body?.projectId || '');

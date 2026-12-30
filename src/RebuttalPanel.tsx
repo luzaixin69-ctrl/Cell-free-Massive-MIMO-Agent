@@ -18,6 +18,8 @@ import {
   X,
 } from 'lucide-react';
 import {copyTextToClipboard} from './MarkdownMessage';
+import {groupByReviewer} from './reviewer-groups';
+import type {RebuttalService} from '../server/rebuttal';
 
 export type RebuttalStatus = 'todo' | 'draft' | 'done';
 
@@ -106,6 +108,95 @@ function statusMeta(status: RebuttalStatus): {label: string; cls: string} {
   }
 }
 
+type RegroupPreview = ReturnType<RebuttalService['previewRegroup']>;
+type RegroupRow = RegroupPreview['rows'][number] & {remove?: boolean};
+
+function RegroupDialog({preview, onCancel, onApplied}: {
+  preview: RegroupPreview;
+  onCancel: () => void;
+  onApplied: (rounds: RebuttalRound[]) => void;
+}) {
+  const {round, version} = preview;
+  const [rows, setRows] = useState<RegroupRow[]>(preview.rows);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const update = (index: number, patch: Partial<RegroupRow>) =>
+    setRows((prev) => prev.map((row, i) => i === index ? {...row, ...patch} : row));
+  const edits = rows.filter((row, i) => row.remove || row.reviewerLabel !== round.items[i].reviewerLabel ||
+    row.originalComment !== round.items[i].originalComment);
+  const kept = rows.filter((row) => !row.remove);
+  const invalid = kept.some((row) => !row.reviewerLabel.trim() || !row.originalComment.trim());
+
+  async function apply() {
+    setSaving(true);
+    try {
+      const result = await ideReq<{rounds: RebuttalRound[]}>(`/rebuttal/rounds/${round.id}/regroup`, {
+        projectId: round.projectId, version, confirm: true,
+        edits: edits.map(({id, reviewerLabel, originalComment, remove}) => ({id, reviewerLabel, originalComment, remove})),
+      });
+      onApplied(result.rounds);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="modal-backdrop">
+      <section className="ide-modal reb-regroup" role="dialog" aria-modal="true" aria-labelledby="regroup-title">
+        <div className="modal-title">
+          <h2 id="regroup-title">重新分组预览 · {round.title}</h2>
+          <button type="button" disabled={saving} onClick={onCancel} aria-label="关闭分组预览">×</button>
+        </div>
+        <p>仅为与导入原文唯一匹配的意见建议分组。可手动修改审稿人和正文，确认后保留原回复、进度、摘要和定位。</p>
+        <div className="reb-regroup-list">
+          {round.rawInput && <details><summary>查看导入原文</summary><pre>{round.rawInput}</pre></details>}
+          {rows.map((row, i) => {
+            const old = round.items[i];
+            return (
+              <fieldset key={row.id} disabled={saving}>
+                <legend>{i + 1} · {old.reviewerLabel} · {old.commentIndex} · {statusMeta(old.status).label}</legend>
+                {!row.matched && <strong>{row.headerOnly ? '仅含标题' : '原文或归属待核实'}，请手动核对</strong>}
+                {row.canRemove && (
+                  <label><input type="checkbox" checked={!!row.remove}
+                    onChange={(e) => update(i, {remove: e.target.checked})} /> 移除此空标题条目</label>
+                )}
+                <div className="reb-regroup-fields">
+                  <input aria-label={`第 ${i + 1} 条审稿人`} value={row.reviewerLabel} disabled={row.remove}
+                    maxLength={60} onChange={(e) => update(i, {reviewerLabel: e.target.value})} />
+                  <textarea aria-label={`第 ${i + 1} 条正文`} value={row.originalComment} disabled={row.remove}
+                    rows={3} onChange={(e) => update(i, {originalComment: e.target.value})} />
+                </div>
+                {(row.reviewerLabel !== old.reviewerLabel || row.originalComment !== old.originalComment) && (
+                  <div>
+                    {row.originalComment !== old.originalComment && <pre>原文：{old.originalComment}</pre>}
+                    <button type="button" className="rp-link-btn" onClick={() => update(i, {
+                      reviewerLabel: old.reviewerLabel, originalComment: old.originalComment, remove: false,
+                    })}>保留原条目</button>
+                  </div>
+                )}
+              </fieldset>
+            );
+          })}
+        </div>
+        <div className="modal-help" aria-live="polite">
+          {kept.length} 条 · {[...groupByReviewer(kept)].map(([name, items]) => `${name} (${items.length})`).join(' · ')}
+          {kept.length !== rows.length && ` · 将移除 ${rows.length - kept.length} 条空标题`}
+          {invalid && ' · 请填写审稿人及意见正文'}
+          {error && <div role="alert">{error}</div>}
+        </div>
+        <div className="modal-actions">
+          <button type="button" disabled={saving} onClick={onCancel}>取消</button>
+          <button type="button" className="primary" disabled={saving || !edits.length || invalid} onClick={() => void apply()}>
+            确认修改 {edits.length} 条
+          </button>
+        </div>
+      </section>
+    </div>
+  );
+}
+
 export default function RebuttalPanel({
   projectId,
   rounds,
@@ -136,6 +227,7 @@ export default function RebuttalPanel({
   const [showPasteBox, setShowPasteBox] = useState(true);
   const [pasteText, setPasteText] = useState('');
   const [parsing, setParsing] = useState(false);
+  const [regroup, setRegroup] = useState<RegroupPreview | null>(null);
 
   // Manual add item box
   const [showAddItem, setShowAddItem] = useState(false);
@@ -208,19 +300,35 @@ export default function RebuttalPanel({
     });
   }, [activeRound]);
 
-  const reviewers = useMemo(() => {
-    if (!activeRound) return [];
-    return [...new Set(activeRound.items.map((it) => it.reviewerLabel))];
-  }, [activeRound]);
+  const reviewers = useMemo(() => groupByReviewer(activeRound?.items || []), [activeRound]);
+
+  useEffect(() => {
+    if (!reviewers.has(reviewerFilter)) setReviewerFilter('all');
+  }, [reviewers, reviewerFilter]);
 
   const visibleItems = useMemo(() => {
     if (!activeRound) return [];
-    return activeRound.items.filter((it) => {
-      if (reviewerFilter !== 'all' && it.reviewerLabel !== reviewerFilter) return false;
-      if (statusFilter !== 'all' && it.status !== statusFilter) return false;
-      return true;
-    });
-  }, [activeRound, reviewerFilter, statusFilter]);
+    const items = reviewerFilter === 'all' ? activeRound.items : reviewers.get(reviewerFilter) || [];
+    return items.filter((it) => statusFilter === 'all' || it.status === statusFilter);
+  }, [activeRound, reviewers, reviewerFilter, statusFilter]);
+
+  async function previewRegroup() {
+    if (!activeRound) return;
+    if (activeRound.items.some((item) => {
+      const buf = editBuffers[item.id];
+      return buf && (buf.manuscriptLocation !== item.manuscriptLocation ||
+        buf.responseDraft !== item.responseDraft || buf.revisionSummary !== item.revisionSummary);
+    })) {
+      setError('请先保存修改，再重新分组。');
+      return;
+    }
+    setError('');
+    try {
+      setRegroup(await ideReq<RegroupPreview>(`/rebuttal/rounds/${activeRound.id}/regroup`, {projectId}));
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }
 
   const handleCreateRound = async () => {
     if (!projectId || !newRoundTitle.trim()) return;
@@ -637,7 +745,7 @@ export default function RebuttalPanel({
             <div>
               <h4>粘贴审稿意见一键智能拆条（0 Token）</h4>
               <small>
-                自动识别 Reviewer 1 / #2 / Associate Editor 及 Comment 1、Q1、1.、(1)、Major Comment 等结构，并自动检索当前项目 .tex 相关行号。
+                自动识别 Reviewer: 1 / Reviewer #2 / Associate Editor 及 Comment 1、Q1、1.、(1)、Major Comment 等结构，并自动检索当前项目 .tex 相关行号。
               </small>
             </div>
             <span className="rp-free-tag">0 Token</span>
@@ -683,19 +791,25 @@ export default function RebuttalPanel({
             >
               全部审稿人 ({activeRound.items.length})
             </button>
-            {reviewers.map((rev) => (
+            {[...reviewers].map(([rev, items]) => (
               <button
                 key={rev}
                 type="button"
                 className={`rp-filter-pill ${reviewerFilter === rev ? 'active' : ''}`}
                 onClick={() => setReviewerFilter(rev)}
               >
-                {rev} ({activeRound.items.filter((i) => i.reviewerLabel === rev).length})
+                {rev} ({items.length})
               </button>
             ))}
           </div>
 
           <div className="reb-filter-right">
+            {activeRound.items.length > 0 && (
+              <button type="button" className="rp-mini-btn" onClick={() => void previewRegroup()}
+                disabled={Boolean(parsing || savingItemId || draftingItemId || locatingId)}>
+                重新分组
+              </button>
+            )}
             <div className="rp-seg-group">
               {(
                 [
@@ -982,6 +1096,16 @@ export default function RebuttalPanel({
           </div>
         </div>
       ) : null}
+
+      {regroup && regroup.round.projectId === projectId && regroup.round.id === activeRound?.id && (
+        <RegroupDialog preview={regroup} onCancel={() => setRegroup(null)} onApplied={(next) => {
+          onRoundsChange(next);
+          setRegroup(null);
+          setReviewerFilter('all');
+          setStatusFilter('all');
+          onNotify('已保存审稿意见分组。');
+        }} />
+      )}
 
       {/* AI Draft Token Estimate & Confirmation Modal */}
       {draftEstimate && (

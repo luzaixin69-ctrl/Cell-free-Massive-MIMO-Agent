@@ -1,6 +1,7 @@
 import {existsSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {randomUUID} from 'node:crypto';
+import {createHash, randomUUID} from 'node:crypto';
+import {groupByReviewer, normalizeReviewerLabel, numberedReviewer} from '../src/reviewer-groups.ts';
 import {FileWorkspace} from './files.ts';
 import {LocalResearchDb} from './local-db.ts';
 import {
@@ -81,27 +82,17 @@ export type RebuttalDraftEstimate = {
   warningText: string;
 };
 
-const REVIEWER_HEADER_RE =
-  /^\s*(?:[-=#*]{2,}\s*)?(?:Comments?\s+(?:from|to\s+the\s+Author\s+by)\s+)?(Reviewer\s*#?\s*[A-Za-z0-9]+|Referee\s*#?\s*[A-Za-z0-9]+|Associate\s+Editor(?:\s*\(AE\))?|Editor(?:-in-Chief)?|Handling\s+Editor|AE|审稿人\s*#?\s*[0-9A-Za-z]+|副主编|主编)(?:\s*[:：\-—=]*\s*(?:Comments?|Remarks?|Review)?)?\s*(?:[-=#*]{2,})?\s*[:：]?\s*$/i;
-
-const INLINE_REVIEWER_PREFIX_RE =
-  /^\s*(Reviewer\s*#?\s*[A-Za-z0-9]+|Referee\s*#?\s*[A-Za-z0-9]+|Associate\s+Editor|Editor(?:-in-Chief)?|审稿人\s*#?\s*[0-9A-Za-z]+)\s*[:：]\s*(.+)$/i;
+const editor = /Associate\s+Editor(?:\s*\(AE\))?|Editor(?:-in-Chief)?|Handling\s+Editor|AE|副主编|主编|编辑/i;
+const label = `${numberedReviewer.source}|${editor.source}`;
+const REVIEWER_HEADER_RE = new RegExp(
+  String.raw`^(?:[-=#*]{2,}\s*)?(?:Comments?\s+(?:from|to\s+the\s+Author\s+by)\s+)?(${label})\s*[:：\-—=]*\s*(?:Comments?(?:\s+to\s+(?:the\s+)?Authors?)?|Remarks?|Review)?\s*(?:[-=#*]{2,})?\s*[:：]?$`, 'i',
+);
+const INLINE_REVIEWER_PREFIX_RE = new RegExp(String.raw`^(?<label>${label})\s*[:：]\s*(?<body>.+)$`, 'i');
+const AUTHOR_HEADING = /^(?:\*{2})?comments?\s+to\s+(?:the\s+)?authors?\s*[:：]?(?:\*{2})?$/i;
+const SEPARATOR = /^[-=_*]{4,}$/;
 
 const COMMENT_START_RE =
   /^\s*((?:Major|Minor|General|Specific|Technical|Editorial)?\s*Comment\s*#?\s*\d+(?:\.\d+)?|Q\s*\d+(?:\.\d+)?|R\d+\s*[-.#]\s*\d+|Point\s*#?\s*\d+|Issue\s*#?\s*\d+|Question\s*#?\s*\d+|意见\s*\d+|问题\s*\d+|\(\d+\)|\[\d+\]|\d+[.)、])\s*[:：\-—]?\s*(.*)$/i;
-
-function normalizeReviewerLabel(raw: string): string {
-  const s = raw.trim().replace(/\s+/g, ' ');
-  const revM = /^(?:Reviewer|Referee)\s*#?\s*([A-Za-z0-9]+)$/i.exec(s);
-  if (revM) return `Reviewer ${revM[1].toUpperCase()}`;
-  if (/^(?:Associate\s+Editor|AE)/i.test(s)) return 'Associate Editor';
-  if (/^Editor(?:-in-Chief)?/i.test(s) || /^Handling\s+Editor/i.test(s)) return 'Editor';
-  const zhM = /^审稿人\s*#?\s*([0-9A-Za-z]+)$/.exec(s);
-  if (zhM) return `Reviewer ${zhM[1].toUpperCase()}`;
-  if (/^副主编/.test(s)) return 'Associate Editor';
-  if (/^主编/.test(s)) return 'Editor';
-  return s;
-}
 
 function normalizeCommentIndex(rawMarker: string, fallbackNum: number): string {
   const m = rawMarker.trim();
@@ -132,7 +123,11 @@ function normalizeCommentIndex(rawMarker: string, fallbackNum: number): string {
  * with graceful single-item fallback when unnumbered.
  */
 export function parseReviewerComments(rawText: string): ParsedCommentDraft[] {
-  const normalized = String(rawText || '').replace(/\r\n/g, '\n').trim();
+  return splitReviewerComments(rawText, 'Reviewer 1');
+}
+
+function splitReviewerComments(rawText: string, fallbackLabel: string): ParsedCommentDraft[] {
+  const normalized = String(rawText || '').replace(/\r\n?/g, '\n').trim();
   if (!normalized) return [];
 
   const lines = normalized.split('\n');
@@ -144,6 +139,7 @@ export function parseReviewerComments(rawText: string): ParsedCommentDraft[] {
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
+    if (SEPARATOR.test(trimmed) || AUTHOR_HEADING.test(trimmed)) continue;
     const headerMatch = REVIEWER_HEADER_RE.exec(trimmed);
     if (headerMatch) {
       currentBlock = {
@@ -154,18 +150,18 @@ export function parseReviewerComments(rawText: string): ParsedCommentDraft[] {
       continue;
     }
 
-    const inlineMatch = INLINE_REVIEWER_PREFIX_RE.exec(trimmed);
-    if (inlineMatch && !COMMENT_START_RE.test(trimmed)) {
+    const inlineMatch = INLINE_REVIEWER_PREFIX_RE.exec(trimmed)?.groups;
+    if (inlineMatch) {
       currentBlock = {
-        reviewerLabel: normalizeReviewerLabel(inlineMatch[1]),
-        lines: [inlineMatch[2]],
+        reviewerLabel: normalizeReviewerLabel(inlineMatch.label),
+        lines: [inlineMatch.body],
       };
       blocks.push(currentBlock);
       continue;
     }
 
     if (!currentBlock) {
-      currentBlock = {reviewerLabel: 'Reviewer 1', lines: []};
+      currentBlock = {reviewerLabel: fallbackLabel, lines: []};
       blocks.push(currentBlock);
     }
     currentBlock.lines.push(rawLine);
@@ -178,14 +174,12 @@ export function parseReviewerComments(rawText: string): ParsedCommentDraft[] {
     const blockText = block.lines.join('\n').trim();
     if (!blockText) continue;
 
-    // Ignore trivial separator lines
-    const cleanedLines = block.lines.filter((l) => !/^\s*[-=_*]{4,}\s*$/.test(l));
-    let subItems: Array<{index: string; bodyLines: string[]}> = [];
-    let preambleLines: string[] = [];
+    const subItems: Array<{index: string; bodyLines: string[]}> = [];
+    const preambleLines: string[] = [];
     let active: {index: string; bodyLines: string[]} | null = null;
     let counter = 0;
 
-    for (const line of cleanedLines) {
+    for (const line of block.lines) {
       const m = COMMENT_START_RE.exec(line);
       if (m) {
         // Avoid false split on years like "2024." or very large numbers
@@ -211,9 +205,9 @@ export function parseReviewerComments(rawText: string): ParsedCommentDraft[] {
     }
 
     if (subItems.length > 0) {
-      // If there is a substantive general preamble (>= 25 chars) before item 1, keep it as General Comment
+      // Short feedback can be substantive, especially in Chinese.
       const preamble = preambleLines.join('\n').trim();
-      if (preamble.length >= 25 && !/^(?:comments?\s+to\s+(?:the\s+)?authors?|review|summary)\s*:?$/i.test(preamble)) {
+      if (preamble && !/^(?:review|summary)\s*[:：]?$/i.test(preamble)) {
         results.push({
           reviewerLabel: block.reviewerLabel,
           commentIndex: 'General Comment',
@@ -238,15 +232,6 @@ export function parseReviewerComments(rawText: string): ParsedCommentDraft[] {
         originalComment: blockText,
       });
     }
-  }
-
-  // Final safety net
-  if (results.length === 0) {
-    results.push({
-      reviewerLabel: 'Reviewer 1',
-      commentIndex: 'Comment 1',
-      originalComment: normalized,
-    });
   }
 
   return results;
@@ -473,11 +458,7 @@ function escapeLatexPreservingMath(text: string): string {
 }
 
 export function renderRebuttalTex(round: RebuttalRound): string {
-  const byReviewer = new Map<string, RebuttalItem[]>();
-  for (const item of round.items) {
-    if (!byReviewer.has(item.reviewerLabel)) byReviewer.set(item.reviewerLabel, []);
-    byReviewer.get(item.reviewerLabel)!.push(item);
-  }
+  const byReviewer = groupByReviewer(round.items);
 
   const lines: string[] = [
     '\\documentclass[11pt,onecolumn]{article}',
@@ -559,11 +540,7 @@ export function renderRebuttalTex(round: RebuttalRound): string {
 }
 
 export function renderRebuttalMarkdown(round: RebuttalRound): string {
-  const byReviewer = new Map<string, RebuttalItem[]>();
-  for (const item of round.items) {
-    if (!byReviewer.has(item.reviewerLabel)) byReviewer.set(item.reviewerLabel, []);
-    byReviewer.get(item.reviewerLabel)!.push(item);
-  }
+  const byReviewer = groupByReviewer(round.items);
 
   const lines: string[] = [
     `# Response to Reviewers — ${round.title}`,
@@ -619,6 +596,39 @@ type FallbackProjectData = {
   rounds: Array<Omit<RebuttalRound, 'items' | 'stats'>>;
   items: RebuttalItem[];
 };
+
+type RegroupEdit = Pick<RebuttalItem, 'id' | 'reviewerLabel' | 'originalComment'> & {remove?: boolean};
+
+// Legacy imports sometimes put the next reviewer's heading at the end of
+// the preceding comment. Never use it as evidence of that comment's owner.
+function withoutBoundaryHeadings(text: string) {
+  const lines = text.split(/\r?\n/);
+  const metadata = (line: string) => !line || REVIEWER_HEADER_RE.test(line) ||
+    AUTHOR_HEADING.test(line) || SEPARATOR.test(line);
+  let start = 0;
+  let end = lines.length;
+  while (start < end && metadata(lines[start].trim())) start++;
+  while (end > start && metadata(lines[end - 1].trim())) end--;
+  return lines.slice(start, end).join('\n').trim();
+}
+
+function removableHeading(item: RebuttalItem) {
+  return !withoutBoundaryHeadings(item.originalComment) && item.status === 'todo' &&
+    !item.responseDraft && !item.revisionSummary && !item.manuscriptLocation && !item.linkedLocations.length;
+}
+
+function roundVersion(round: RebuttalRound) {
+  return createHash('sha256').update(JSON.stringify(round)).digest('hex');
+}
+
+function uniqueBodies<T>(items: T[], body: (item: T) => string) {
+  const index = new Map<string, T | null>();
+  for (const item of items) {
+    const key = body(item);
+    index.set(key, index.has(key) ? null : item);
+  }
+  return index;
+}
 
 export class RebuttalService {
   private fallbackDir: string;
@@ -870,6 +880,7 @@ export class RebuttalService {
     if (!rawText) throw Error('请先粘贴审稿人意见原文。');
 
     const parsed = parseReviewerComments(rawText);
+    if (!parsed.length) throw Error('仅检测到标题或空编号，请补充审稿意见正文。');
     const round = params.roundId
       ? this.getRound(params.projectId, params.roundId)
       : this.createRound({
@@ -919,16 +930,94 @@ export class RebuttalService {
       this.saveItem(item);
     }
 
-    if (this.db.available && this.db.raw) {
-      this.db.raw
-        .prepare('UPDATE rebuttal_rounds SET raw_input = ?, updated_at = ? WHERE id = ?')
-        .run(rawText, now, round.id);
+    if (params.roundId) {
+      const rawInput = [round.rawInput, rawText].filter(Boolean).join('\n\n');
+      if (this.db.available && this.db.raw) {
+        this.db.raw.prepare('UPDATE rebuttal_rounds SET raw_input = ?, updated_at = ? WHERE id = ?')
+          .run(rawInput, now, round.id);
+      } else {
+        const data = this.loadFallback(params.projectId);
+        const stored = data.rounds.find((r) => r.id === round.id)!;
+        stored.rawInput = rawInput;
+        stored.updatedAt = now;
+        this.saveFallback(params.projectId, data);
+      }
     }
 
     return {
       round: this.getRound(params.projectId, round.id),
       createdCount: parsed.length,
     };
+  }
+
+  previewRegroup(projectId: string, roundId: string) {
+    const round = this.getRound(projectId, roundId);
+    // Unlabelled input is not evidence that an existing item belongs to Reviewer 1.
+    const parsed = splitReviewerComments(round.rawInput, '');
+    const source = uniqueBodies(parsed, (item) => item.originalComment);
+    const bodies = round.items.map((item) => withoutBoundaryHeadings(item.originalComment));
+    const existing = uniqueBodies(bodies, (body) => body);
+    const legacy = round.items.some((item, i) => item.originalComment.trim() !== bodies[i]) ||
+      round.items.every((item) => item.reviewerLabel === 'Reviewer 1');
+    const rows = round.items.map((item, i) => {
+      const body = bodies[i];
+      const label = existing.get(body) && source.get(body)?.reviewerLabel;
+      // A clean round can contain intentional manual assignments. Flag conflicts
+      // for review instead of suggesting that a later preview undo them.
+      const match = label && (legacy || label === normalizeReviewerLabel(item.reviewerLabel));
+      return {
+        id: item.id,
+        reviewerLabel: match ? label : item.reviewerLabel,
+        originalComment: match ? body : item.originalComment,
+        matched: Boolean(match),
+        headerOnly: !body,
+        canRemove: removableHeading(item),
+      };
+    });
+    return {round, version: roundVersion(round), rows};
+  }
+
+  applyRegroup(projectId: string, roundId: string, version: string, edits: RegroupEdit[]) {
+    const round = this.getRound(projectId, roundId);
+    if (version !== roundVersion(round)) throw Error('轮次已有更改，请关闭后重新预览。');
+    if (!Array.isArray(edits) || !edits.length) throw Error('请选择需要更改的条目。');
+    const items = new Map(round.items.map((item) => [item.id, item]));
+    const changes = new Map<string, RebuttalItem | null>();
+    const now = new Date().toISOString();
+    for (const edit of edits) {
+      const item = items.get(edit?.id);
+      if (!item || changes.has(item.id)) throw Error('条目不属于当前轮次或重复提交。');
+      if (this.activeDraftAborts.has(item.id)) throw Error('正在起草回复，请稍后重新预览。');
+      if (edit.remove === true) {
+        if (!removableHeading(item)) throw Error('仅可移除没有回复、进度和定位的纯标题。');
+        changes.set(item.id, null);
+        continue;
+      }
+      if (typeof edit.reviewerLabel !== 'string' || typeof edit.originalComment !== 'string') {
+        throw Error('请填写审稿人和意见正文。');
+      }
+      const reviewerLabel = normalizeReviewerLabel(edit.reviewerLabel);
+      const originalComment = edit.originalComment.trim();
+      if (!reviewerLabel || reviewerLabel.length > 60 || !originalComment) throw Error('请检查审稿人和意见正文。');
+      changes.set(item.id, {...item, reviewerLabel, originalComment, updatedAt: now});
+    }
+    if (this.db.available) {
+      this.db.transaction((db) => {
+        const update = db.prepare('UPDATE rebuttal_items SET reviewer_label = ?, original_comment = ?, updated_at = ? WHERE id = ? AND round_id = ?');
+        const remove = db.prepare('DELETE FROM rebuttal_items WHERE id = ? AND round_id = ?');
+        for (const [id, item] of changes) {
+          if (item) update.run(item.reviewerLabel, item.originalComment, now, id, roundId);
+          else remove.run(id, roundId);
+        }
+        db.prepare('UPDATE rebuttal_rounds SET updated_at = ? WHERE id = ?').run(now, roundId);
+      });
+    } else {
+      const data = this.loadFallback(projectId);
+      data.items = data.items.flatMap((item) => changes.has(item.id) ? changes.get(item.id) ?? [] : item);
+      data.rounds.find((r) => r.id === roundId)!.updatedAt = now;
+      this.saveFallback(projectId, data);
+    }
+    return this.getRound(projectId, roundId);
   }
 
   addItem(params: {
@@ -942,8 +1031,8 @@ export class RebuttalService {
     const round = this.getRound(params.projectId, params.roundId);
     const originalComment = String(params.originalComment || '').trim();
     if (!originalComment) throw Error('请输入审稿意见内容。');
-    const reviewerLabel = String(params.reviewerLabel || 'Reviewer 1').trim().slice(0, 60);
-    const existingForReviewer = round.items.filter((it) => it.reviewerLabel === reviewerLabel).length;
+    const reviewerLabel = normalizeReviewerLabel(params.reviewerLabel || '').slice(0, 60) || 'Reviewer 1';
+    const existingForReviewer = groupByReviewer(round.items).get(reviewerLabel)?.length || 0;
     const commentIndex =
       String(params.commentIndex || '').trim().slice(0, 40) || `Comment ${existingForReviewer + 1}`;
     const maxOrder = round.items.reduce((m, it) => Math.max(m, it.sortOrder), 0);
@@ -987,7 +1076,7 @@ export class RebuttalService {
       ...item,
       reviewerLabel:
         patch.reviewerLabel !== undefined
-          ? String(patch.reviewerLabel).trim().slice(0, 60) || item.reviewerLabel
+          ? normalizeReviewerLabel(patch.reviewerLabel).slice(0, 60) || item.reviewerLabel
           : item.reviewerLabel,
       commentIndex:
         patch.commentIndex !== undefined
