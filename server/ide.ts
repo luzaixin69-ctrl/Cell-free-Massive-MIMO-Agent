@@ -12,6 +12,7 @@ import {
   type NativePickRunner,
 } from './directories.ts';
 import type {CodexAdapter} from './model.ts';
+import {WorkbenchCodex, storageBusy} from './codex-storage.ts';
 import {ModelSettingsStore} from './llm-settings.ts';
 import {LocalResearchDb} from './local-db.ts';
 import {AcronymService} from './acronyms.ts';
@@ -77,10 +78,14 @@ export function createIde(
     },
   };
 
+  const transport = polishModel?.transport ?? new WorkbenchCodex(
+    data, defaultRoot, home => new CodexTransport(defaultRoot, home),
+  );
+  if (transport instanceof WorkbenchCodex) transport.projects = () => files.projects.map(p => p.root);
   const agent = new CodexCodingAgent(
     files,
     hub,
-    polishModel?.transport ?? new CodexTransport(defaultRoot),
+    transport,
     () => process.env.OPENAI_API_KEY,
     settings,
     researchContext,
@@ -116,7 +121,10 @@ export function createIde(
 
   // --- Projects & Directories ---
   router.get('/projects', (_req, res) => res.json({projects: files.projects, defaultRoot}));
-  router.post('/projects', (req, res) => res.json(files.add(req.body.root)));
+  router.post('/projects', (req, res) => {
+    if (transport instanceof WorkbenchCodex) transport.assertProject(req.body.root);
+    res.json(files.add(req.body.root));
+  });
   router.delete('/projects/:id', (req, res) => {
     const id = String(req.params.id || '');
     const removed = files.remove(id);
@@ -143,7 +151,11 @@ export function createIde(
 
   // --- Model Settings & Status ---
   router.get('/model-config', (_req, res) => res.json(agent.apiConfiguration()));
-  router.post('/login/api', async (_req, res) => {
+  const checkStorage = (scope: unknown) => {
+    if (scope !== undefined && scope !== transport.storage) throw Error('存储选择已变化，请刷新后重试。');
+  };
+  router.post('/login/api', async (req, res) => {
+    checkStorage(req.body?.storage);
     res.json(await agent.loginApi());
   });
   router.get('/settings/model', (_req, res) => res.json(settings.getPublic()));
@@ -252,12 +264,21 @@ export function createIde(
     res.json(await agent.status(req.query.codex === '1' || agent.account.pending)),
   );
   router.post('/login', async (req, res) => {
+    checkStorage(req.body?.storage);
     const type = req.body?.type ?? 'chatgpt';
     if (type !== 'chatgpt' && type !== 'chatgptDeviceCode') throw Error('不支持此授权方式。');
     res.json(await agent.login(type));
   });
   router.post('/login/cancel', (req, res) => {
     res.json({canceled: agent.account.cancel(req.body?.id)});
+  });
+  router.post('/login/storage', async (req, res) => {
+    const scope = req.body?.storage;
+    if (scope !== 'system' && scope !== 'private') throw Error('无效的存储选择。');
+    if (req.body?.from !== transport.storage) throw Error('存储选择已变化，请刷新后重试。');
+    if (polishModel?.busy) throw Error(storageBusy);
+    await agent.selectStorage(scope);
+    res.json({storage: transport.storage});
   });
   router.get('/terminal', (req, res) => res.json(terminal.list(String(req.query.projectId))));
   router.post('/terminal', (req, res) =>

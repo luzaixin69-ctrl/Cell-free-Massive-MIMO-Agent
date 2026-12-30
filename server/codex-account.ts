@@ -1,5 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import type {AgentTransport} from './agent.ts';
+import {policyError, storageError} from './codex-storage.ts';
 
 type LoginType = 'chatgpt' | 'chatgptDeviceCode';
 type Phase = 'pending' | 'verifying' | 'confirmed' | 'failed' | 'canceled' | 'expired';
@@ -14,10 +15,27 @@ type Attempt = {
 const lifetime = 5 * 60_000;
 const verificationWindow = 10_000;
 
+const readonlyError = '官方登录无法保存，凭据文件为只读。若本机共享目录冲突，可选择工作台独立存储重新授权。若已使用独立存储或只读由组织管理，请联系管理员。';
+const persistError = '官方登录无法保存到本机。请检查所选存储是否可用，或联系管理员。';
+type Completion = {success: boolean; failure?: string};
+
+// Classify errors at the boundary, never store or relay CLI error text.
+export function loginFailure(error: unknown) {
+  if (typeof error !== 'string') return;
+  if ([policyError, storageError, readonlyError, persistError].includes(error)) return error;
+  if (/managed policy|administrator|organization policy|forced_login_method|login method .*not allowed/i.test(error)) return policyError;
+  if (/read[ -]?only|EROFS/i.test(error)) return readonlyError;
+  if (/persist_failed|credentials could not be saved|failed to (?:persist|save) credentials/i.test(error)) return persistError;
+}
+
 // account/read is scoped to the active model provider. It is not equivalent to
 // the CLI's system-wide login status. Discard identity fields at the RPC boundary.
 export async function readOfficialAccount(transport: AgentTransport) {
-  const r = await transport.call('account/read', {refreshToken: false}).catch(() => undefined);
+  let failure: string | undefined;
+  const r = await transport.call('account/read', {refreshToken: false}).catch(e => {
+    failure = loginFailure(e?.message);
+    return undefined;
+  });
   const requiresOpenaiAuth = typeof r?.requiresOpenaiAuth === 'boolean'
     ? r.requiresOpenaiAuth as boolean : undefined;
   const type = r?.account?.type;
@@ -36,14 +54,14 @@ export async function readOfficialAccount(transport: AgentTransport) {
     : issue === 'noAccount' ? '未登录' : '无法核实';
   const message = issue === 'providerMismatch'
     ? '当前 Codex 提供方不使用 OpenAI 认证，无法核实 ChatGPT。请检查 CLI 是否允许使用官方 OpenAI 提供方，无需重复网页登录。'
-    : issue === 'readFailed' ? '无法读取官方 Codex 账号，请检查 CODEX_BIN 和本机服务连接后重新核实。'
+    : issue === 'readFailed' ? failure || '无法读取官方 Codex 账号，请检查 CODEX_BIN 和本机服务连接后重新核实。'
     : issue === 'unknownResponse' ? '无法识别账号响应，请核对 Codex CLI 版本并重新核实。'
-    : issue === 'noAccount' ? '工作台的官方 Codex 未识别到本机登录。请使用本页授权，或在启动服务的用户下检查 codex login status。'
+    : issue === 'noAccount' ? '当前 Codex 存储尚未识别到登录，请使用本页的官方链接或设备码授权。'
     : '已识别本机官方登录。模型权限和额度以实际发送任务时的结果为准。';
   return {
     available: issue !== 'readFailed' && issue !== 'unknownResponse',
     loggedIn: !!accountType, accountType, requiresOpenaiAuth, issue, mode, message, planType,
-    providerMode: 'codex' as const, version: transport.version,
+    providerMode: 'codex' as const, version: transport.version, storage: transport.storage,
   };
 }
 
@@ -60,7 +78,7 @@ function officialLink(value: unknown) {
 // Only the initiating response carries the link/code. Never retain the raw
 // completion error, account identity, or browser material in session history.
 export class CodexAccount {
-  private starting?: Map<string, boolean>;
+  private starting?: Map<string, Completion>;
   private attempt?: Attempt;
   private loginId?: string;
   private timer?: NodeJS.Timeout;
@@ -78,12 +96,19 @@ export class CodexAccount {
 
   get pending() { return !!this.loginId || !!this.starting; }
 
+  storageChanged() {
+    this.invalidate();
+    this.attempt = undefined;
+    this.verificationError = '';
+    this.changed();
+  }
+
   async start(type: LoginType) {
     this.expire();
     if (this.pending) {
       throw Object.assign(Error('已有授权正在进行，请先取消再重试。'), {status: 409});
     }
-    const early = this.starting = new Map<string, boolean>();
+    const early = this.starting = new Map<string, Completion>();
     this.attempt = undefined;
     this.verificationError = '';
     this.invalidate();
@@ -107,8 +132,10 @@ export class CodexAccount {
       if (early.has(loginId)) this.complete(early.get(loginId)!);
       else this.changed();
       return {id, url, userCode: device ? r.userCode as string : undefined};
-    } catch {
+    } catch (e) {
       if (loginId) this.stopRemote(loginId);
+      const failure = loginFailure((e as Error)?.message);
+      if (failure) throw Error(failure);
       throw Error(type === 'chatgptDeviceCode'
         ? '无法启动设备码授权。请检查 Codex 版本、网络及账号权限，或改用网页登录。'
         : '无法启动官方网页登录。请检查 Codex 版本、网络和本机回调端口，或尝试设备码。');
@@ -153,10 +180,10 @@ export class CodexAccount {
     return true;
   }
 
-  private complete(success: boolean) {
+  private complete({success, failure}: Completion) {
     if (this.attempt?.phase !== 'pending') return;
-    if (!success) {
-      this.finish('failed', '官方授权失败或已失效。请检查网络及账号权限后重试，或更换登录方式。');
+    if (!success || failure) {
+      this.finish('failed', failure || '官方授权失败或已失效。请检查网络及账号权限后重试，或更换登录方式。');
     } else {
       clearTimeout(this.timer);
       this.verificationError = '已收到回调，但本机账号读取超时。请检查 Codex 服务连接并点击“重新核实授权”。';
@@ -185,8 +212,9 @@ export class CodexAccount {
     if (method === 'account/login/completed') {
       const {loginId, success} = params ?? {};
       if (typeof loginId !== 'string' || !loginId || typeof success !== 'boolean') return;
-      if (this.starting && this.starting.size < 16 && !this.starting.has(loginId)) this.starting.set(loginId, success);
-      else if (loginId === this.loginId) this.complete(success);
+      const completion = {success, failure: loginFailure(params.error)};
+      if (this.starting && this.starting.size < 16 && !this.starting.has(loginId)) this.starting.set(loginId, completion);
+      else if (loginId === this.loginId) this.complete(completion);
     } else if (method === 'account/updated') {
       // No loginId on this event. It invalidates the account, never confirms an attempt.
       this.invalidate();
@@ -222,7 +250,7 @@ export class CodexAccount {
         this.verificationError = snapshot.accountType === 'apiKey'
           ? '本机仍使用 Codex API key，尚未切换到 ChatGPT。请确认登录方式并重新核实授权。'
           : snapshot.issue === 'readFailed' ? snapshot.message
-          : '已收到回调，但官方提供方未返回账号。请在启动服务的用户下检查 codex login status，确认后点击“重新核实授权”。';
+          : '已收到回调，但官方提供方未返回账号。请确认所选存储与授权时一致，点击“重新核实授权”。';
       }
     }
     // A later manual check may find a valid login after verification timed out.

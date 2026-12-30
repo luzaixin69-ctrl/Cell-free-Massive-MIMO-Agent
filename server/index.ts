@@ -3,9 +3,10 @@ import {readFileSync,writeFileSync,existsSync,mkdirSync,appendFileSync} from 'no
 import {replaceTex,checks,search,type Source} from './core.ts';import {WorkStore} from './store.ts';import {CodexAdapter} from './model.ts';import {protectPolish,restorePolish} from './polish.ts';
 import {createIde} from './ide.ts';
 import {CodexTransport} from './agent.ts';
+import {WorkbenchCodex} from './codex-storage.ts';
 import {createRuntime} from './runtime.ts';
 import {ModelSettingsStore} from './llm-settings.ts';
-const root=resolve(import.meta.dirname,'..');const port=Number(process.env.PORT)||4318;const data=process.env.RESEARCH_DATA_DIR?resolve(process.env.RESEARCH_DATA_DIR):join(root,'data');mkdirSync(data,{recursive:true});const work=new WorkStore(join(data,'workspace'));const modelSettings=new ModelSettingsStore(data);const model=new CodexAdapter(join(data,'model-context'),modelSettings,new CodexTransport(root));const app=express();
+const root=resolve(import.meta.dirname,'..');const port=Number(process.env.PORT)||4318;const data=process.env.RESEARCH_DATA_DIR?resolve(process.env.RESEARCH_DATA_DIR):join(root,'data');mkdirSync(data,{recursive:true});const work=new WorkStore(join(data,'workspace'));const modelSettings=new ModelSettingsStore(data);const transport=new WorkbenchCodex(join(data,'ide'),root,home=>new CodexTransport(root,home));const model=new CodexAdapter(join(data,'model-context'),modelSettings,transport);const app=express();
 const upload=multer({storage:multer.memoryStorage(),limits:{fileSize:12*1024*1024,files:1}});const allowed=new Set([`127.0.0.1:${port}`,`localhost:${port}`,'127.0.0.1:4318','localhost:4318','127.0.0.1:5173','localhost:5173']);
 const sharedBuiltinBookDir=process.env.RESEARCH_BUILTIN_BOOK_DIR?resolve(process.env.RESEARCH_BUILTIN_BOOK_DIR):undefined;
 app.use((req,res,next)=>{if(!allowed.has(req.headers.host||''))return res.status(403).json({error:'仅允许本机访问。'});const origin=req.headers.origin;if(origin){try{if(!allowed.has(new URL(origin).host))return res.status(403).json({error:'拒绝跨站请求。'});}catch{return res.status(403).end();}}if(req.headers['sec-fetch-site']==='cross-site')return res.status(403).end();next();});app.use(express.json({limit:'6mb'}));

@@ -17,6 +17,7 @@ export type ModelStatus = {
   login?: CodexStatus['login'];
   issue?: CodexStatus['issue'];
   accountType?: CodexStatus['accountType'];
+  storage?: CodexStatus['storage'];
 };
 
 export function useModelConnection(settingsOpen: boolean) {
@@ -74,7 +75,7 @@ export function useModelConnection(settingsOpen: boolean) {
     return () => { stopped = true; clearTimeout(timer); };
   }, [waiting, link, refresh]);
 
-  const authorize = async (action: 'chatgpt' | 'chatgptDeviceCode' | 'cancel' | 'api') => {
+  const authorize = async (action: 'chatgpt' | 'chatgptDeviceCode' | 'cancel' | 'api' | 'storage') => {
     setAuthorizing(true);
     setLink(undefined);
     generation.current++;
@@ -82,7 +83,9 @@ export function useModelConnection(settingsOpen: boolean) {
       const start = action === 'chatgpt' || action === 'chatgptDeviceCode';
       const response = await fetch('/api/ide/login' + (start ? '' : '/' + action), {
         method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify(start ? {type: action} : {id: login?.id}),
+        body: JSON.stringify(action === 'storage'
+          ? {from: codex?.storage, storage: codex?.storage === 'private' ? 'system' : 'private'}
+          : start ? {type: action, storage: codex?.storage} : {id: login?.id, storage: codex?.storage}),
       });
       const result = await response.json();
       if (!response.ok) throw Error(result.error || '无法启动官方授权，请重试。');

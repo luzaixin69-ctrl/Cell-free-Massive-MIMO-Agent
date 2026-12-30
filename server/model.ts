@@ -24,6 +24,8 @@ export interface ModelAdapter {
 // The IDE handles approvals and login. Research threads use the same connection
 // and an isolated, read-only working directory.
 export class CodexAdapter implements ModelAdapter {
+  private generations = 0;
+  get busy() { return this.generations > 0; }
   constructor(
     private cwd: string,
     private modelSettings?: ModelSettingsStore,
@@ -39,6 +41,15 @@ export class CodexAdapter implements ModelAdapter {
   }
 
   async generate(prompt: string, onDelta: (s: string) => void) {
+    this.generations++;
+    try {
+      return await this.generateResponse(prompt, onDelta);
+    } finally {
+      this.generations--;
+    }
+  }
+
+  private async generateResponse(prompt: string, onDelta: (s: string) => void) {
     if (this.modelSettings?.getInternal().mode === 'openai-compatible') {
       return this.modelSettings.chatCompletion({
         messages: [

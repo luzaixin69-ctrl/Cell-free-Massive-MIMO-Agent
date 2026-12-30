@@ -96,13 +96,18 @@ export default function SettingsModal({
   const [testResult, setTestResult] = useState<{ok: boolean; message: string; detail?: string; latencyMs?: number}>();
   const [formError, setFormError] = useState('');
   const {model, codex, login, waiting, link, authorizing, refresh} = connection;
+  const independent = codex?.storage === 'private';
   const usingCodexKey = codex?.accountType === 'apiKey';
   const codexMessage = usingCodexKey
     ? '本机 Codex 正使用 API key，尚未识别 ChatGPT 订阅。要改用订阅，请通过官方链接或设备码授权，确认显示 ChatGPT 和套餐后再使用。'
     : codex?.message;
   const loginAction = async (action: Parameters<ModelConnection['authorize']>[0]) => {
+    if (action === 'storage' && !window.confirm(
+      (independent ? '切回本机原有 Codex 存储？' : '切换到工作台独立存储？首次使用需重新授权。若组织要求只读，请取消并联系管理员。') +
+      '这会切换整个工作台的 Codex 连接并记住选择。已有登录不会被复制或退出，旧对话保留，切回原存储可继续原线程。'
+    )) return;
     if (action === 'api' && codex?.accountType === 'chatgpt' &&
-        !window.confirm('这会将本机 Codex 从 ChatGPT 登录切换为后端 API key。确认切换吗？')) return;
+        !window.confirm('这会将当前存储中的 Codex 从 ChatGPT 登录切换为后端 API key。确认切换吗？')) return;
     setFormError('');
     setTestResult(undefined);
     try {
@@ -400,6 +405,18 @@ export default function SettingsModal({
                 {connection.error && <div className="tool-alert error" role="alert">{connection.error}</div>}
                 {mode === 'codex' ? (
                   <div className="provider-box">
+                    {codex?.storage && (
+                      <div className="codex-action-list">
+                        <strong>登录存储 · {independent ? '工作台独立' : '本机原有'}</strong>
+                        <small>{independent
+                          ? '官方 CLI 在当前用户的工作台专用目录保存登录。可新建对话，原线程需切回原存储继续。'
+                          : '若官方页面提示凭据文件只读，可选择独立存储，再获取新的登录链接。组织限制请联系管理员。'}</small>
+                        <button type="button" disabled={authorizing || waiting || busy || testing}
+                          onClick={() => loginAction('storage')}>
+                          {independent ? '切回本机原有存储' : '使用工作台独立存储'}
+                        </button>
+                      </div>
+                    )}
                     <div role="status">
                       <strong>官方 Codex · {codex?.mode ?? '正在检测'}</strong>
                       {login?.phase !== 'verifying' && login?.message !== codexMessage && <p>{codexMessage}</p>}
@@ -442,7 +459,7 @@ export default function SettingsModal({
                           </button>
                           {settings?.envApiKeyConfigured && (
                             <button type="button" disabled={busy} onClick={() => loginAction('api')}>
-                              改用后端 OPENAI_API_KEY 登录 Codex（切换本机登录方式）
+                              改用后端 OPENAI_API_KEY 登录 Codex（切换当前存储的登录方式）
                             </button>
                           )}
                         </>

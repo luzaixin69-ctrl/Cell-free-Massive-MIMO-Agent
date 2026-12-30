@@ -7,7 +7,8 @@ import type {ServerRequest, ThreadStartParams, TurnStartParams, ThreadItem} from
 import {officialProvider, officialServerArgs} from './protocol.ts';
 import {FileWorkspace, inside, safePath} from './files.ts';
 import {EventHub, type IdeEvent} from './events.ts';
-import {CodexAccount} from './codex-account.ts';
+import {CodexAccount, loginFailure} from './codex-account.ts';
+import {childEnvironment, policyError, storageBusy, type CodexStorage} from './codex-storage.ts';
 import {
   ToolsUnsupportedError,
   type ModelSettingsStore,
@@ -35,12 +36,16 @@ export type AgentSession = {
   permission: Permission;
   actualPermission?: string;
   threadId?: string;
+  threadStorage?: CodexStorage;
   turnId?: string;
   status: string;
   events: IdeEvent[];
 };
 
 export interface AgentTransport {
+  readonly storage?: CodexStorage;
+  readonly switching?: boolean;
+  selectStorage?(scope: CodexStorage): Promise<void>;
   call(method: string, params: unknown): Promise<any>;
   respond(id: number | string, result: unknown): void;
   reject(id: number | string, message: string): void;
@@ -91,11 +96,11 @@ export class CodexTransport implements AgentTransport {
   private sequence = 1;
   private pending = new Map<
     number,
-    {resolve: (x: any) => void; reject: (e: Error) => void; timer: NodeJS.Timeout}
+    {method: string; resolve: (x: any) => void; reject: (e: Error) => void; timer: NodeJS.Timeout}
   >();
   private handlers = new Set<(msg: any) => void>();
 
-  constructor(private cwd: string) {}
+  constructor(private cwd: string, private home?: string) {}
 
   private send(message: unknown) {
     if (!this.proc || this.proc.killed) throw Error('官方 Codex 连接已关闭。');
@@ -109,7 +114,7 @@ export class CodexTransport implements AgentTransport {
         this.pending.delete(id);
         rejectPromise(Error(`官方 Codex 请求超时：${method}，未自动重试。`));
       }, method === 'account/read' ? 5000 : 30000);
-      this.pending.set(id, {resolve: resolvePromise, reject: rejectPromise, timer});
+      this.pending.set(id, {method, resolve: resolvePromise, reject: rejectPromise, timer});
       try {
         this.send({id, method, params});
       } catch (e) {
@@ -124,8 +129,11 @@ export class CodexTransport implements AgentTransport {
     if (this.initialization) return this.initialization;
     this.initialization = (async () => {
       const exe = process.env.CODEX_BIN || 'codex';
+      const env = this.home ? childEnvironment(this.home) : undefined;
       try {
         this.version = execFileSync(exe, ['--version'], {
+          env,
+          stdio: ['ignore', 'pipe', 'ignore'],
           encoding: 'utf8',
           windowsHide: true,
           timeout: 10000,
@@ -134,6 +142,7 @@ export class CodexTransport implements AgentTransport {
         throw Error('未找到官方 Codex，请配置后端 CODEX_BIN 或通过 start.ps1 启动。');
       }
       this.proc = spawn(exe, officialServerArgs, {
+        env,
         cwd: this.cwd,
         windowsHide: true,
         stdio: 'pipe',
@@ -169,19 +178,22 @@ export class CodexTransport implements AgentTransport {
           if (p) {
             clearTimeout(p.timer);
             this.pending.delete(m.id);
-            m.error
-              ? p.reject(Error(`官方 Codex 请求失败 (${m.error.code})；请检查登录状态或版本。`))
-              : p.resolve(m.result);
+            if (m.error) {
+              const failure = p.method === 'account/login/start' && loginFailure(m.error.message);
+              p.reject(Error(failure || '官方 Codex 请求失败，请检查登录状态或版本。'));
+            } else p.resolve(m.result);
           }
         }
       });
-      await this.request('initialize', {
+      const initialized = await this.request('initialize', {
         clientInfo: {
           name: 'local_project_agent_ide',
           title: 'Local Project Agent IDE',
           version: '0.2.0',
         },
       });
+      if (this.home && (typeof initialized?.codexHome !== 'string' ||
+          relative(this.home, initialized.codexHome) !== '')) throw Error(policyError);
       this.send({method: 'initialized', params: {}});
     })();
     const initializing = this.initialization;
@@ -370,6 +382,15 @@ export class CodexCodingAgent implements CodingAgentAdapter {
     return this.account.status();
   }
 
+  async selectStorage(scope: CodexStorage) {
+    if (!this.transport.selectStorage) throw Error('此版本暂不支持独立存储。');
+    if (this.account.pending || this.starting.size || this.approvals.size ||
+        this.sessions.some(s => s.status !== 'idle')) throw Error(storageBusy);
+    await this.transport.selectStorage(scope);
+    this.activeThreads.clear();
+    this.account.storageChanged();
+  }
+
   async status(includeCodex = false) {
     const custom = () => this.modelSettings?.getInternal().mode === 'openai-compatible';
     if (custom() && !includeCodex) {
@@ -381,6 +402,7 @@ export class CodexCodingAgent implements CodingAgentAdapter {
   }
 
   login(type: 'chatgpt' | 'chatgptDeviceCode' = 'chatgpt') {
+    if (this.transport.switching) throw Error(storageBusy);
     return this.account.start(type);
   }
 
@@ -1051,6 +1073,7 @@ export class CodexCodingAgent implements CodingAgentAdapter {
   }
 
   async run(id: string, text: string) {
+    if (this.transport.switching) throw Error(storageBusy);
     const s = this.session(id);
     if (this.starting.has(id) || ['running', 'canceling'].includes(s.status)) {
       throw Error('当前会话已有任务，请先取消或等待完成。');
@@ -1081,6 +1104,10 @@ export class CodexCodingAgent implements CodingAgentAdapter {
         return;
       }
 
+      const scope = this.transport.storage ?? 'system';
+      if (s.threadId && (s.threadStorage ?? 'system') !== scope) {
+        throw Error('此对话属于另一处 Codex 存储。请在设置中切回原存储继续，或新建对话。');
+      }
       const turnCtx = this.researchContext?.buildTurnContext(text, s.projectId);
       const baseInstructions =
         '你是本地项目 coding agent。工作目录是用户选定的项目。可按用户任务读取文件、执行命令和修改文件；遵守官方沙箱和审批。默认不要读取隐藏文件、凭据、认证文件、私钥，不访问项目外数据，除非用户明确请求并完成相应审批。不要把科研知识库示例当成事实来源。Cell-free Massive MIMO 是用户研究画像的默认领域。';
@@ -1103,6 +1130,7 @@ export class CodexCodingAgent implements CodingAgentAdapter {
         };
         const r = await this.transport.call('thread/start', params);
         s.threadId = r.thread.id;
+        s.threadStorage = scope;
         s.actualPermission = r.sandbox?.type || s.permission;
         this.activeThreads.add(s.threadId!);
         if (r.sandbox?.type === 'dangerFullAccess') {
@@ -1263,7 +1291,8 @@ export class CodexCodingAgent implements CodingAgentAdapter {
       return;
     }
     const threadId = message.params?.threadId;
-    const s = threadId ? this.sessions.find((x) => x.threadId === threadId) : undefined;
+    const s = threadId ? this.sessions.find(x => x.threadId === threadId &&
+      (x.threadStorage ?? 'system') === (this.transport.storage ?? 'system')) : undefined;
     if (message.id !== undefined) {
       const request = message as ServerRequest;
       if (!s) {
